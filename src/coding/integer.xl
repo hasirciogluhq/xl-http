@@ -1,0 +1,77 @@
+// The integers with a prefix of HPACK and QPACK (RFC 7541 section 5.1).
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+
+/// Appends `value`: its first byte is `pattern`, with the value in the low `prefix` bits (1 to 8).
+export fn writeInteger(out: *String, pattern: u8, prefix: u32, value: u64) {
+    local most: u64 = (1 as u64 << prefix) - 1
+    if value < most {
+        out.push(pattern | value as u8)
+        return
+    }
+    out.push(pattern | most as u8)
+    local rest = value - most
+    while rest >= 128 {
+        out.push((rest & 127) as u8 | 128)
+        rest >>= 7
+    }
+    out.push(rest as u8)
+}
+
+/// Reads an integer at `at` and moves `at` behind it. None when the data ends inside it or it takes more than nine bytes
+/// after the first, which also bounds a run of empty continuation bytes.
+export fn readInteger(data: str, at: *usize, prefix: u32) -> Option<u64> {
+    local i = *at
+    if i >= data.len { return Option.None }
+    local most: u64 = (1 as u64 << prefix) - 1
+    local value = data[i] as u64 & most
+    i++
+    if value == most {
+        local shift: u32 = 0
+        while true {
+            if i >= data.len || shift > 56 { return Option.None }
+            local b = data[i]
+            i++
+            value += (b & 127) as u64 << shift
+            shift += 7
+            if b & 128 == 0 { break }
+        }
+    }
+    *at = i
+    return Option.Some(value)
+}
+
+#if test
+/// What `value` becomes and reads back, as "length:value".
+fn roundTrip(value: u64, prefix: u32) -> bool {
+    local out = String()
+    writeInteger(&out, 0, prefix, value)
+    local at: usize = 0
+    local got = readInteger(out.asStr(), &at, prefix)
+    return got.isSome() && got.unwrapOr(0) == value && at == out.length()
+}
+
+@test fn theExamplesOfTheSpecification() {
+    local out = String()
+    writeInteger(&out, 0, 5, 10)
+    writeInteger(&out, 0, 5, 1337)
+    writeInteger(&out, 0, 8, 42)
+    assert!(out.equals("\x0a\x1f\x9a\x0a\x2a"))
+}
+
+@test fn everySizeReadsBack() {
+    for prefix in [1, 4, 5, 6, 7, 8] {
+        for value in [0 as u64, 1, 30, 31, 127, 128, 254, 255, 256, 16383, 1048576, 4294967295, 4611686018427387903] {
+            assert!(roundTrip(*value, *prefix as u32))
+        }
+    }
+}
+
+@test fn aCutOrEndlessIntegerIsRefused() {
+    for bad in ["", "\x1f", "\x1f\x80", "\x1f\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"] {
+        local at: usize = 0
+        assert!(readInteger(*bad, &at, 5).isNone() && at == 0)
+    }
+}
+#endif

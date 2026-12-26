@@ -1,0 +1,182 @@
+// The Huffman code of HPACK and QPACK (RFC 7541 Appendix B). The code is canonical, so the lengths alone give it: codes go
+// up in order of length, then of symbol.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError, broken
+
+const SYMBOLS: usize = 257      // the bytes and the end symbol
+const END: u16 = 256
+const SHORTEST: usize = 5
+const LONGEST: usize = 30
+// The length of the code of each symbol in two digits, ten symbols to a line.
+define LENGTHS =
+    "13232828282828282824" +
+    "30282830282828282828" +
+    "28283028282828282828" +
+    "28280610101213060811" +
+    "10100811080606060505" +
+    "05060606060606060708" +
+    "15061210130607070707" +
+    "07070707070707070707" +
+    "07070707070707070807" +
+    "08131913140615050605" +
+    "06050606060507070606" +
+    "06050607060505060707" +
+    "07070715111413282022" +
+    "20202222222322232323" +
+    "23232423242422232423" +
+    "23232321222322232324" +
+    "22212022222323212322" +
+    "22242122232321212221" +
+    "23222323202222222322" +
+    "22232626201922232225" +
+    "26262627272624251921" +
+    "26272726272421212626" +
+    "28272727202420212221" +
+    "21232222252524242623" +
+    "26272626272727272728" +
+    "27272727272630"
+
+export class Huffman {
+    codes: Vec<u32>             // of each symbol, aligned to the low bit
+    lengths: Vec<u8>
+    order: Vec<u16>             // the symbols in the order of their codes
+    first: Vec<u64>             // by length: the first code
+    start: Vec<usize>           // by length: where its symbols begin in `order`
+    limit: Vec<u64>             // by length: the codes of this length and shorter are below it, as 30 bits
+
+    fn init(self) {
+        self.codes = Vec<u32>()
+        self.lengths = Vec<u8>()
+        self.order = Vec<u16>()
+        self.first = Vec<u64>()
+        self.start = Vec<usize>()
+        self.limit = Vec<u64>()
+        self.lengths.reserve(SYMBOLS)
+        self.codes.reserve(SYMBOLS)
+        self.order.reserve(SYMBOLS)
+        local digits: str = LENGTHS
+        for i in 0..SYMBOLS {
+            self.lengths.push((digits[2 * i] - b'0') * 10 + (digits[2 * i + 1] - b'0'))
+            self.codes.push(0)
+        }
+        local code: u64 = 0
+        for length in 0..LONGEST + 1 {
+            code <<= 1
+            self.first.push(code)
+            self.start.push(self.order.length())
+            for symbol in 0..SYMBOLS {
+                if *self.lengths.get(symbol) as usize != length { continue }
+                self.order.push(symbol as u16)
+                self.codes.set(symbol, code as u32)
+                code++
+            }
+            self.limit.push(code << (LONGEST - length) as u64)
+        }
+    }
+
+    /// The bytes `data` takes when coded.
+    fn encodedLength(self, data: str) -> usize {
+        local bits: usize = 0
+        for b in data { bits += *self.lengths.get(b as usize) as usize }
+        return (bits + 7) / 8
+    }
+
+    /// Appends the code of `data`, filled up to a whole byte with ones.
+    fn encode(self, data: str, out: *String) {
+        local pending: u64 = 0
+        local have: u64 = 0
+        for b in data {
+            local length = *self.lengths.get(b as usize) as u64
+            pending = pending << length | *self.codes.get(b as usize) as u64
+            have += length
+            while have >= 8 {
+                have -= 8
+                out.push((pending >> have & 255) as u8)
+            }
+        }
+        if have > 0 { out.push(((pending << (8 - have) | (255 as u64 >> have)) & 255) as u8) }
+    }
+
+    /// Appends what `data` stands for, at most `most` bytes. Refused: the end symbol, and padding that is longer than seven
+    /// bits or not all ones (RFC 7541 section 5.2).
+    fn decode(self, data: str, out: *String, most: usize) -> Result<bool, HttpError> {
+        local pending: u64 = 0
+        local have: u64 = 0
+        local i: usize = 0
+        local written: usize = 0
+        while true {
+            while have <= 56 && i < data.len {
+                pending = pending << 8 | data[i] as u64
+                have += 8
+                i++
+            }
+            if have == 0 { break }
+            // the next 30 bits, filled up with ones when fewer are left
+            local most30: u64 = LONGEST as u64
+            local next: u64 = have >= most30 ? pending >> (have - most30) :
+                pending << (most30 - have) | ((1 as u64 << (most30 - have)) - 1)
+            next &= (1 as u64 << most30) - 1
+            local length: usize = SHORTEST
+            while length < LONGEST && next >= *self.limit.get(length) { length++ }
+            if length as u64 > have {
+                local ones: u64 = (1 as u64 << have) - 1
+                if have > 7 || pending & ones != ones { return Result.Err(broken("Huffman padding")) }
+                break
+            }
+            local at = *self.start.get(length) + ((next >> (LONGEST - length) as u64) - *self.first.get(length)) as usize
+            local symbol = *self.order.get(at)
+            if symbol == END { return Result.Err(broken("Huffman end symbol")) }
+            if written == most { return Result.Err(HttpError.HeadTooLarge) }
+            out.push(symbol as u8)
+            written++
+            have -= length as u64
+        }
+        return Result.Ok(true)
+    }
+}
+
+#if test
+@test fn theCodeIsCompleteAndMatchesTheTable() {
+    local table = Huffman()
+    local kraft: u64 = 0
+    for i in 0..SYMBOLS { kraft += 1 as u64 << (LONGEST - *table.lengths.get(i) as usize) as u64 }
+    assert!(kraft == 1 as u64 << LONGEST)
+    for pair in [(0, 0x1ff8), (10, 0x3ffffffc), (32, 0x14), (48, 0), (58, 0x5c), (92, 0x7fff0), (97, 3), (122, 0x7b),
+        (163, 0x3fffdb), (199, 0x1ffffec), (249, 0xffffffe), (255, 0x3ffffee), (256, 0x3fffffff)] {
+        local (symbol, code) = *pair
+        assert!(*table.codes.get(symbol as usize) == code as u32)
+    }
+}
+
+@test fn everyByteReadsBack() {
+    local table = Huffman()
+    local all = String()
+    for i in 0..256 { all.push(i as u8) }
+    local coded = String()
+    table.encode(all.asStr(), &coded)
+    assert!(coded.length() == table.encodedLength(all.asStr()))
+    local back = String()
+    assert!(table.decode(coded.asStr(), &back, 256).isOk() && back.equals(&all))
+}
+
+@test fn badPaddingAndTheEndSymbolAreRefused() {
+    local table = Huffman()
+    for bad in ["\xff", "\x00", "\xff\xff\xff\xff", "\x1f\xff"] {
+        local out = String()
+        assert!(table.decode(*bad, &out, 100).isErr())
+    }
+    local out = String()
+    assert!(table.decode("\x1f", &out, 100).isOk() && out.equals("a"))
+}
+
+@test fn theOutputIsBounded() {
+    local table = Huffman()
+    local coded = String()
+    table.encode("aaaaaaaaaa", &coded)
+    local out = String()
+    assert!(table.decode(coded.asStr(), &out, 9).isErr() && out.length() == 9)
+}
+#endif

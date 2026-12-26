@@ -1,0 +1,157 @@
+// The tables of HPACK (RFC 7541 sections 2.3 and 4): the fixed one of the specification and the one that both ends build.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/testing/assert" import assert
+from "../../headers" import Field
+
+const ENTRY_OVERHEAD: usize = 32        // counted for each entry (section 4.1)
+export const STATIC_COUNT: usize = 61
+
+/// The name of static entry `index`, 1 to 61.
+export fn staticName(index: usize) -> str {
+    switch index {
+        case 1 { return ":authority" }
+        case 2, 3 { return ":method" }
+        case 4, 5 { return ":path" }
+        case 6, 7 { return ":scheme" }
+        case 8, 9, 10, 11, 12, 13, 14 { return ":status" }
+        case 15 { return "accept-charset" }
+        case 16 { return "accept-encoding" }
+        case 17 { return "accept-language" }
+        case 18 { return "accept-ranges" }
+        case 19 { return "accept" }
+        case 20 { return "access-control-allow-origin" }
+        case 21 { return "age" }
+        case 22 { return "allow" }
+        case 23 { return "authorization" }
+        case 24 { return "cache-control" }
+        case 25 { return "content-disposition" }
+        case 26 { return "content-encoding" }
+        case 27 { return "content-language" }
+        case 28 { return "content-length" }
+        case 29 { return "content-location" }
+        case 30 { return "content-range" }
+        case 31 { return "content-type" }
+        case 32 { return "cookie" }
+        case 33 { return "date" }
+        case 34 { return "etag" }
+        case 35 { return "expect" }
+        case 36 { return "expires" }
+        case 37 { return "from" }
+        case 38 { return "host" }
+        case 39 { return "if-match" }
+        case 40 { return "if-modified-since" }
+        case 41 { return "if-none-match" }
+        case 42 { return "if-range" }
+        case 43 { return "if-unmodified-since" }
+        case 44 { return "last-modified" }
+        case 45 { return "link" }
+        case 46 { return "location" }
+        case 47 { return "max-forwards" }
+        case 48 { return "proxy-authenticate" }
+        case 49 { return "proxy-authorization" }
+        case 50 { return "range" }
+        case 51 { return "referer" }
+        case 52 { return "refresh" }
+        case 53 { return "retry-after" }
+        case 54 { return "server" }
+        case 55 { return "set-cookie" }
+        case 56 { return "strict-transport-security" }
+        case 57 { return "transfer-encoding" }
+        case 58 { return "user-agent" }
+        case 59 { return "vary" }
+        case 60 { return "via" }
+        case 61 { return "www-authenticate" }
+        default { return "" }
+    }
+}
+
+/// The value of static entry `index`; most have none.
+export fn staticValue(index: usize) -> str {
+    switch index {
+        case 2 { return "GET" }
+        case 3 { return "POST" }
+        case 4 { return "/" }
+        case 5 { return "/index.html" }
+        case 6 { return "http" }
+        case 7 { return "https" }
+        case 8 { return "200" }
+        case 9 { return "204" }
+        case 10 { return "206" }
+        case 11 { return "304" }
+        case 12 { return "400" }
+        case 13 { return "404" }
+        case 14 { return "500" }
+        case 16 { return "gzip, deflate" }
+        default { return "" }
+    }
+}
+
+/// The entries both ends keep, addressed behind the static ones: index 62 is the newest.
+export class DynamicTable {
+    entries: Vec<Field>         // oldest first
+    size: usize                 // the sum of the entry sizes
+    capacity: usize
+
+    fn init(self, capacity: usize) {
+        self.entries = Vec<Field>()
+        self.size = 0
+        self.capacity = capacity
+    }
+
+    fn count(self) -> usize { return self.entries.length() }
+
+    /// The entry of `index`, from 62 on; `index` must be at most 61 + `count()`.
+    fn entry(self, index: usize) -> *Field { return self.entries.get(self.entries.length() + STATIC_COUNT - index) }
+
+    fn evictUntil(self, most: usize) {
+        while self.size > most {
+            local old = self.entries.remove(0)
+            self.size -= old.name.length() + old.value.length() + ENTRY_OVERHEAD
+        }
+    }
+
+    fn setCapacity(self, capacity: usize) {
+        self.capacity = capacity
+        self.evictUntil(capacity)
+    }
+
+    /// Adds the newest entry and drops the oldest ones that no longer fit. An entry larger than the table empties it.
+    fn add(self, name: str, value: str) {
+        local need = name.len + value.len + ENTRY_OVERHEAD
+        if need > self.capacity {
+            self.evictUntil(0)
+            return
+        }
+        self.evictUntil(self.capacity - need)
+        self.entries.push(Field(String(name), String(value)))
+        self.size += need
+    }
+}
+
+#if test
+@test fn theNewestEntryComesFirst() {
+    local table = DynamicTable(100)
+    table.add("a", "1")
+    table.add("b", "2")
+    assert!(table.size == 68 && table.entry(62).name.equals("b") && table.entry(63).name.equals("a"))
+    table.add("c", "3")
+    assert!(table.count() == 2 && table.entry(63).name.equals("b"))
+}
+
+@test fn anEntryThatDoesNotFitEmptiesTheTable() {
+    local table = DynamicTable(40)
+    table.add("a", "1")
+    table.add("name", "a long value")
+    assert!(table.count() == 0 && table.size == 0)
+    table.add("a", "1")
+    table.setCapacity(0)
+    assert!(table.count() == 0)
+}
+
+@test fn theStaticTableHasItsEnds() {
+    assert!(staticName(1) == ":authority" && staticName(61) == "www-authenticate")
+    assert!(staticName(8) == ":status" && staticValue(8) == "200" && staticValue(16) == "gzip, deflate")
+    for i in 1..STATIC_COUNT + 1 { assert!(staticName(i).len > 0) }
+}
+#endif

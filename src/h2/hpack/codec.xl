@@ -1,0 +1,339 @@
+// HPACK (RFC 7541): a field list to a header block and back. Each direction of a connection has its own table.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../../error" import HttpError, broken
+from "../../headers" import Headers
+from "../../coding/integer" import readInteger, writeInteger
+from "../../coding/huffman" import Huffman
+from "table" import DynamicTable, staticName, staticValue, STATIC_COUNT
+
+export define TABLE_SIZE = 4096     // what both ends start with, and the most the encoder uses
+
+/// Whether a field must never enter a table, where a guess could be confirmed by its effect on the size (RFC 7541
+/// section 7.1).
+export fn isSensitive(name: str) -> bool {
+    return name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie"
+}
+
+export class HpackDecoder {
+    table: DynamicTable
+    huffman: Huffman
+    allowed: usize              // the table size this end announced
+    maxList: usize              // the most a decoded list may weigh, 32 more than its bytes per field
+
+    fn init(self, allowed: usize, maxList: usize) {
+        self.table = DynamicTable(allowed)
+        self.huffman = Huffman()
+        self.allowed = allowed
+        self.maxList = maxList
+    }
+
+    fn string(self, block: str, at: *usize, into: *String, most: usize) -> Result<bool, HttpError> {
+        if *at >= block.len { return Result.Err(broken("header block ends early")) }
+        local coded = block[*at] & 128 != 0
+        local length = readInteger(block, at, 7)
+        if length.isNone() || length.unwrapOr(0) > (block.len - *at) as u64 {
+            return Result.Err(broken("header block ends early"))
+        }
+        local n = length.unwrap() as usize
+        local data = block[*at..*at + n]
+        *at = *at + n
+        if coded { return self.huffman.decode(data, into, most) }
+        if n > most { return Result.Err(HttpError.HeadTooLarge) }
+        into.append(data)
+        return Result.Ok(true)
+    }
+
+    /// Appends the name of table entry `index`, and its value when `value` is wanted.
+    fn lookup(self, index: u64, name: *String, value: *String, both: bool) -> Result<bool, HttpError> {
+        if index == 0 || index > (STATIC_COUNT + self.table.count()) as u64 {
+            return Result.Err(broken("no such table entry"))
+        }
+        local i = index as usize
+        if i <= STATIC_COUNT {
+            name.append(staticName(i))
+            if both { value.append(staticValue(i)) }
+        } else {
+            local entry = self.table.entry(i)
+            name.append(&entry.name)
+            if both { value.append(&entry.value) }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Appends the fields of a whole block to `into`. Any error leaves the table unusable: the connection must end with
+    /// COMPRESSION_ERROR.
+    fn decode(self, block: str, into: *Headers) -> Result<bool, HttpError> {
+        local at: usize = 0
+        local weight: usize = 0
+        local seen = false
+        local name = String()
+        local value = String()
+        while at < block.len {
+            local b = block[at]
+            if b & 0xe0 == 0x20 {
+                if seen { return Result.Err(broken("table size update after a field")) }
+                local size = readInteger(block, &at, 5)
+                if size.isNone() || size.unwrapOr(0) > self.allowed as u64 {
+                    return Result.Err(broken("table size over the announced one"))
+                }
+                self.table.setCapacity(size.unwrap() as usize)
+                continue
+            }
+            seen = true
+            name.clear()
+            value.clear()
+            local indexed = b & 0x80 != 0
+            local adds = b & 0xc0 == 0x40
+            local prefix: u32 = indexed ? 7 : adds ? 6 : 4
+            local index = readInteger(block, &at, prefix)
+            if index.isNone() { return Result.Err(broken("header block ends early")) }
+            if weight + 32 > self.maxList { return Result.Err(HttpError.HeadTooLarge) }
+            local room = self.maxList - weight - 32
+            if indexed {
+                self.lookup(index.unwrap(), &name, &value, true)?
+            } else {
+                if index.unwrapOr(0) == 0 {
+                    self.string(block, &at, &name, room)?
+                } else {
+                    self.lookup(index.unwrap(), &name, &value, false)?
+                }
+                if name.length() > room { return Result.Err(HttpError.HeadTooLarge) }
+                self.string(block, &at, &value, room - name.length())?
+            }
+            if name.length() + value.length() > room { return Result.Err(HttpError.HeadTooLarge) }
+            weight += name.length() + value.length() + 32
+            if adds { self.table.add(name.asStr(), value.asStr()) }
+            into.add(&name, &value)
+        }
+        return Result.Ok(true)
+    }
+}
+
+export class HpackEncoder {
+    table: DynamicTable
+    huffman: Huffman
+    update: Option<usize>       // the smallest capacity since the last block, when it changed
+
+    fn init(self, capacity: usize) {
+        self.table = DynamicTable(capacity)
+        self.huffman = Huffman()
+        self.update = Option.None
+    }
+
+    /// The table size the peer allows; at most `TABLE_SIZE` of it is used.
+    fn setCapacity(self, allowed: u64) {
+        local capacity = allowed < TABLE_SIZE as u64 ? allowed as usize : TABLE_SIZE
+        if capacity == self.table.capacity && self.update.isNone() { return }
+        local lowest = self.update.isSome() && self.update.unwrapOr(0) < capacity ? self.update.unwrapOr(0) : capacity
+        self.update = Option.Some(lowest)
+        self.table.setCapacity(capacity)
+    }
+
+    /// Starts a header block: a change of the table size is told first (RFC 7541 section 4.2).
+    fn begin(self, out: *String) {
+        if self.update.isNone() { return }
+        local lowest = self.update.unwrap()
+        if lowest < self.table.capacity { writeInteger(out, 0x20, 5, lowest as u64) }
+        writeInteger(out, 0x20, 5, self.table.capacity as u64)
+        self.update = Option.None
+    }
+
+    fn string(self, data: str, out: *String) {
+        local coded = self.huffman.encodedLength(data)
+        if coded <= data.len {
+            writeInteger(out, 0x80, 7, coded as u64)
+            self.huffman.encode(data, out)
+        } else {
+            writeInteger(out, 0, 7, data.len as u64)
+            out.append(data)
+        }
+    }
+
+    /// Appends one field of a block that `begin` started. `name` must be in lower case. A `sensitive` field is sent so that no
+    /// table on the way may keep it.
+    fn field(self, name: str, value: str, sensitive: bool, out: *String) {
+        local named: usize = 0
+        for i in 1..STATIC_COUNT + 1 {
+            if staticName(i) != name { continue }
+            if !sensitive && staticValue(i) == value {
+                writeInteger(out, 0x80, 7, i as u64)
+                return
+            }
+            if named == 0 { named = i }
+        }
+        for i in STATIC_COUNT + 1..STATIC_COUNT + 1 + self.table.count() {
+            local entry = self.table.entry(i)
+            if !entry.name.equals(name) { continue }
+            if !sensitive && entry.value.equals(value) {
+                writeInteger(out, 0x80, 7, i as u64)
+                return
+            }
+            if named == 0 { named = i }
+        }
+        if sensitive {
+            writeInteger(out, 0x10, 4, named as u64)
+        } else {
+            writeInteger(out, 0x40, 6, named as u64)
+        }
+        if named == 0 { self.string(name, out) }
+        self.string(value, out)
+        if !sensitive { self.table.add(name, value) }
+    }
+}
+
+#if test
+/// The bytes written in `text` as hex digits, spaces ignored.
+fn hex(text: str) -> String {
+    local out = String()
+    local high = 0
+    local half = false
+    for c in text {
+        if c == b' ' { continue }
+        local v = c <= b'9' ? (c - b'0') as i32 : (c - b'a' + 10) as i32
+        if half {
+            out.push((high * 16 + v) as u8)
+        } else {
+            high = v
+        }
+        half = !half
+    }
+    return out
+}
+
+/// The fields of a block as "name: value" joined by "|", or the error.
+fn decoded(decoder: *HpackDecoder, block: String) -> String {
+    local headers = Headers()
+    local result = decoder.decode(block.asStr(), &headers)
+    switch result {
+        case Result.Err(e) { return describe(&e) }
+        case Result.Ok(_) { return joined(&headers) }
+    }
+}
+
+fn joined(headers: *Headers) -> String {
+    local out = String()
+    for field in headers.items {
+        if out.length() > 0 { out.push(b'|') }
+        out.append(&field.name)
+        out.append(": ")
+        out.append(&field.value)
+    }
+    return out
+}
+
+/// Encodes "name: value|name: value" as the examples do, without treating a field as sensitive.
+fn encoded(encoder: *HpackEncoder, list: str) -> String {
+    local out = String()
+    encoder.begin(&out)
+    local all = String(list)
+    for item in all.split("|") {
+        local at = item.find(": ") as usize
+        encoder.field(item.asStr()[0..at], item.asStr()[at + 2..item.length()], false, &out)
+    }
+    return out
+}
+
+from "../../error" import describe
+
+const REQUEST_1 = ":method: GET|:scheme: http|:path: /|:authority: www.example.com"
+const REQUEST_2 = ":method: GET|:scheme: http|:path: /|:authority: www.example.com|cache-control: no-cache"
+const REQUEST_3 = ":method: GET|:scheme: https|:path: /index.html|:authority: www.example.com|custom-key: custom-value"
+const RESPONSE_1 = ":status: 302|cache-control: private|date: Mon, 21 Oct 2013 20:13:21 GMT|location: https://www.example.com"
+const RESPONSE_2 = ":status: 307|cache-control: private|date: Mon, 21 Oct 2013 20:13:21 GMT|location: https://www.example.com"
+const RESPONSE_3 = ":status: 200|cache-control: private|date: Mon, 21 Oct 2013 20:13:22 GMT|location: https://www.example.com|" +
+    "content-encoding: gzip|set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
+
+@test fn requestsOfAppendixC3() {
+    local decoder = HpackDecoder(4096, 65536)
+    assert!(decoded(&decoder, hex("8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d")).equals(REQUEST_1))
+    assert!(decoder.table.size == 57)
+    assert!(decoded(&decoder, hex("8286 84be 5808 6e6f 2d63 6163 6865")).equals(REQUEST_2))
+    assert!(decoder.table.size == 110)
+    assert!(decoded(&decoder, hex("8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65")).equals(REQUEST_3))
+    assert!(decoder.table.size == 164)
+}
+
+@test fn requestsOfAppendixC4BothWays() {
+    local decoder = HpackDecoder(4096, 65536)
+    local encoder = HpackEncoder(4096)
+    local first = hex("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff")
+    local second = hex("8286 84be 5886 a8eb 1064 9cbf")
+    local third = hex("8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf")
+    assert!(encoded(&encoder, REQUEST_1).equals(&first))
+    assert!(encoded(&encoder, REQUEST_2).equals(&second))
+    assert!(encoded(&encoder, REQUEST_3).equals(&third))
+    assert!(decoded(&decoder, first).equals(REQUEST_1))
+    assert!(decoded(&decoder, second).equals(REQUEST_2))
+    assert!(decoded(&decoder, third).equals(REQUEST_3))
+    assert!(decoder.table.size == 164 && encoder.table.size == 164)
+}
+
+@test fn responsesOfAppendixC5WithEvictions() {
+    local decoder = HpackDecoder(256, 65536)
+    local first = hex("4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3120 474d 546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d")
+    assert!(decoded(&decoder, first).equals(RESPONSE_1) && decoder.table.size == 222)
+    assert!(decoded(&decoder, hex("4803 3330 37c1 c0bf")).equals(RESPONSE_2) && decoder.table.size == 222)
+    local third = hex("88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d 54c0 5a04 677a 6970 7738 666f 6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b 2076 6572 7369 6f6e 3d31")
+    assert!(decoded(&decoder, third).equals(RESPONSE_3))
+    assert!(decoder.table.size == 215 && decoder.table.count() == 3)
+}
+
+@test fn responsesOfAppendixC6BothWays() {
+    local decoder = HpackDecoder(256, 65536)
+    local encoder = HpackEncoder(256)
+    local first = hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3")
+    local second = hex("4883 640e ffc1 c0bf")
+    local third = hex("88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07")
+    assert!(encoded(&encoder, RESPONSE_1).equals(&first))
+    assert!(encoded(&encoder, RESPONSE_2).equals(&second))
+    assert!(encoded(&encoder, RESPONSE_3).equals(&third))
+    assert!(decoded(&decoder, first).equals(RESPONSE_1))
+    assert!(decoded(&decoder, second).equals(RESPONSE_2))
+    assert!(decoded(&decoder, third).equals(RESPONSE_3))
+    assert!(decoder.table.size == 215 && encoder.table.size == 215)
+}
+
+@test fn aSensitiveFieldEntersNoTable() {
+    local encoder = HpackEncoder(4096)
+    local out = String()
+    encoder.field("authorization", "secret", isSensitive("authorization"), &out)
+    encoder.field("x-token", "abc", true, &out)
+    assert!(encoder.table.count() == 0 && out.at(0) == 0x1f)
+    local decoder = HpackDecoder(4096, 65536)
+    assert!(decoded(&decoder, out).equals("authorization: secret|x-token: abc") && decoder.table.count() == 0)
+}
+
+@test fn aChangedTableSizeIsToldFirst() {
+    local encoder = HpackEncoder(4096)
+    encoder.setCapacity(0)
+    encoder.setCapacity(100000)
+    local out = String()
+    encoder.begin(&out)
+    assert!(out.equals("\x20\x3f\xe1\x1f"))
+    local decoder = HpackDecoder(4096, 65536)
+    assert!(decoder.decode(out.asStr(), &Headers()).isOk() && decoder.table.capacity == 4096)
+}
+
+@test fn aBrokenBlockIsRefused() {
+    for block in ["80", "be", "ff00", "40", "4001 61", "4001 6105 62", "00ff ffff ffff ffff ffff ff01", "8220", "3fe2 1f",
+        "0085 ffff ffff ff01 61"] {
+        local decoder = HpackDecoder(4096, 65536)
+        assert!(decoded(&decoder, hex(*block)).startsWith("malformed message"))
+    }
+}
+
+@test fn aListOverItsLimitStops() {
+    local decoder = HpackDecoder(4096, 200)
+    local block = hex("40 0161")
+    block.push(100)
+    block.append(&String(100, b'v'))
+    // the same entry again and again: a few bytes of input, much output
+    block.append(&hex("bebe bebe bebe bebe"))
+    local headers = Headers()
+    assert!(decoder.decode(block.asStr(), &headers).isErr())
+    assert!(headers.length() == 1)
+}
+#endif

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/hasirciogluhq/xl-http/compare/v0.4.1...v0.5.0) (2026-12-26)
+
+
+### Features
+
+* add HTTP/2 channels, a budget for unread bytes, refuse and public stream sizes ([2b70b95](https://github.com/hasirciogluhq/xl-http/commit/2b70b95715b838fed996a936296281604ad5cdb0))
+
 ## [0.4.1](https://github.com/hasirciogluhq/xl-http/compare/v0.4.0...v0.4.1) (2026-12-26)
 
 

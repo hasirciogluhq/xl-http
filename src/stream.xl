@@ -1,0 +1,201 @@
+// The byte stream a caller brings (a socket, a TLS session) and the buffering above it. It knows nothing of HTTP.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "error" import HttpError
+
+define PIECE = 16384        // bytes asked from the stream at once
+
+/// What a connection reads from and writes to. Both calls block, or suspend the fiber, until they can do something.
+export interface ByteStream {
+    /// Appends at least one and at most `max` bytes to `into`: the count, 0 at the end of the stream, or a negative code.
+    fn read(self, into: *String, max: usize) -> isize
+    /// Sends bytes from the start of `data`: how many were taken, at least one, or a negative code. `data` is a view, so
+    /// that the rest of a short write needs no copy; it is where bytes cross to the system and must not be kept.
+    fn write(self, data: str) -> isize
+}
+
+/// The stream after a switch of protocols (101, or 2xx to CONNECT): first the bytes that were already received, then the
+/// stream itself. It owns those bytes and borrows the stream, which must outlive it; the connection it came from is done.
+export class Upgraded {
+    stream: ByteStream
+    ahead: String
+    used: usize
+
+    fn init(self, stream: ByteStream, ahead: String) {
+        self.stream = stream
+        self.ahead = ahead
+        self.used = 0
+    }
+
+    /// The received bytes that were not read yet, for a caller that goes on with the raw stream; `read` no longer gives them.
+    fn takeBuffered(self) -> String {
+        local rest = self.ahead.slice(self.used, self.ahead.length() - self.used)
+        self.used = self.ahead.length()
+        return rest
+    }
+}
+
+impl ByteStream for Upgraded {
+    fn read(self, into: *String, max: usize) -> isize {
+        local left = self.ahead.length() - self.used
+        if left == 0 { return self.stream.read(into, max) }
+        local n = left < max ? left : max
+        into.append(self.ahead.asStr()[self.used..self.used + n])
+        self.used += n
+        return n as isize
+    }
+
+    fn write(self, data: str) -> isize { return self.stream.write(data) }
+}
+
+/// A stream with what was received and not used yet. It borrows the stream, which must outlive it.
+export class Wire {
+    stream: ByteStream
+    ahead: String           // received, from `taken` on not used
+    taken: usize
+    scanned: usize          // bytes after `taken` already searched by `find`
+
+    fn init(self, stream: ByteStream) {
+        self.stream = stream
+        self.ahead = String()
+        self.taken = 0
+        self.scanned = 0
+    }
+
+    fn buffered(self) -> usize { return self.ahead.length() - self.taken }
+
+    /// Receives more into the buffer: the count, 0 at the end of the stream.
+    fn fill(self) -> Result<usize, HttpError> {
+        if self.buffered() == 0 {
+            self.ahead.clear()
+            self.taken = 0
+        } else if self.taken >= PIECE {
+            self.ahead = self.ahead.slice(self.taken, self.buffered())
+            self.taken = 0
+        }
+        local got = self.stream.read(&self.ahead, PIECE)
+        if got < 0 { return Result.Err(HttpError.Io(got as i32)) }
+        return Result.Ok(got as usize)
+    }
+
+    /// The offset of the first `b` among the buffered bytes. Bytes that were searched are not searched again, so it must be
+    /// asked for the same byte until the buffer is taken from.
+    fn find(self, b: u8) -> Option<usize> {
+        local view = self.ahead.asStr()
+        for i in self.taken + self.scanned..view.len {
+            if view[i] == b {
+                self.scanned = i - self.taken
+                return Option.Some(i - self.taken)
+            }
+        }
+        self.scanned = self.buffered()
+        return Option.None
+    }
+
+    /// The first `n` buffered bytes, without a copy: valid until the next `fill`. `n` is at most `buffered()`.
+    fn peek(self, n: usize) -> str { return self.ahead.asStr()[self.taken..self.taken + n] }
+
+    /// Uses up `n` bytes, at most `buffered()`.
+    fn skip(self, n: usize) {
+        self.taken += n
+        self.scanned = 0
+    }
+
+    /// A copy of the first `n` buffered bytes, which are used up.
+    fn take(self, n: usize) -> String {
+        local out = String(self.peek(n))
+        self.skip(n)
+        return out
+    }
+
+    /// Appends at least one and at most `max` bytes to `out`, from the buffer or straight from the stream; 0 at its end.
+    fn readInto(self, out: *String, max: usize) -> Result<usize, HttpError> {
+        if self.buffered() == 0 {
+            local got = self.stream.read(out, max)
+            if got < 0 { return Result.Err(HttpError.Io(got as i32)) }
+            return Result.Ok(got as usize)
+        }
+        local n = self.buffered() < max ? self.buffered() : max
+        out.append(self.ahead.asStr()[self.taken..self.taken + n])
+        self.taken += n
+        self.scanned = 0
+        return Result.Ok(n)
+    }
+
+    /// Writes all of `data`, in as many calls as the stream needs.
+    fn send(self, data: str) -> Result<bool, HttpError> {
+        local done: usize = 0
+        while done < data.len {
+            local n = self.stream.write(data[done..data.len])
+            if n < 0 { return Result.Err(HttpError.Io(n as i32)) }
+            if n == 0 { return Result.Err(HttpError.Closed) }
+            done += n as usize
+        }
+        return Result.Ok(true)
+    }
+}
+
+#if test
+from "fake" import FakeStream
+#endif
+
+@test fn whatIsBufferedIsUsedBeforeTheStream() {
+    local fake = FakeStream("hello\nworld")
+    fake.step = 3
+    local wire = Wire(fake)
+    assert!(wire.find(b'\n').isNone())
+    while wire.find(b'\n').isNone() { assert!(wire.fill().unwrap() > 0) }
+    assert!(wire.find(b'\n').unwrap() == 5)
+    assert!(wire.take(6).equals("hello\n"))
+    local rest = String()
+    while wire.readInto(&rest, 2).unwrap() > 0 { }
+    assert!(rest.equals("world"))
+}
+
+@test fn aLargeReadKeepsEveryByte() {
+    local text = String(50000, b'x')
+    text.push(b'!')
+    local fake = FakeStream(text.asStr())
+    local wire = Wire(fake)
+    while wire.fill().unwrap() > 0 { }
+    assert!(wire.take(40000).length() == 40000)
+    wire.fill().unwrap()
+    assert!(wire.buffered() == 10001 && wire.find(b'!').unwrap() == 10000)
+}
+
+@test fn anUpgradedStreamGivesTheReceivedBytesFirst() {
+    local fake = FakeStream("later")
+    local upgraded = Upgraded(fake, String("first|"))
+    local out = String()
+    assert!(upgraded.read(&out, 3) == 3 && upgraded.read(&out, 100) == 3)
+    assert!(upgraded.read(&out, 100) == 5 && upgraded.read(&out, 100) == 0)
+    assert!(out.equals("first|later"))
+    assert!(upgraded.write("x") == 1 && fake.output.equals("x"))
+    local raw = Upgraded(fake, String("kept"))
+    assert!(raw.takeBuffered().equals("kept") && raw.takeBuffered().length() == 0)
+}
+
+@test fn shortWritesAreFinished() {
+    local fake = FakeStream("")
+    fake.writeStep = 1
+    local wire = Wire(fake)
+    assert!(wire.send("abcdef").isOk())
+    assert!(fake.output.equals("abcdef"))
+}
+
+@test fn aFailedWriteCarriesItsCode() {
+    local fake = FakeStream("")
+    fake.writeLimit = 3
+    local wire = Wire(fake)
+    switch wire.send("abcdef") {
+        case Result.Ok(_) { assert!(false) }
+        case Result.Err(e) {
+            switch e {
+                case HttpError.Io(code) { assert!(code == -2) }
+                default { assert!(false) }
+            }
+        }
+    }
+}

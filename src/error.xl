@@ -1,0 +1,88 @@
+// Why a message could not be read or written. One enum for both ends of a connection and for every HTTP version.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/testing/assert" import assert
+
+export enum HttpError {
+    /// The stream failed. The number is the negative value its `read` or `write` returned, such as the code of a timeout.
+    Io(i32)
+    /// The stream ended before the message was complete.
+    Closed
+    /// The bytes break the protocol or a smuggling rule. The text says which.
+    Malformed(String)
+    /// The request line is over `Limits.maxLine`.
+    TargetTooLong
+    /// A line, the number of fields or the size of the head is over its limit.
+    HeadTooLarge
+    /// The body is over `Limits.maxBody`, or over the `max` of `readAll`.
+    BodyTooLarge
+    /// A transfer coding other than `chunked`.
+    UnsupportedCoding
+    /// A version that the connection does not speak.
+    UnsupportedVersion
+    /// The connection cannot carry another message.
+    Unusable
+    /// The caller asked for a message that must not be sent, or called out of order. The text says why.
+    Unwritable(String)
+    /// Not an `http://` or `https://` URL.
+    Url
+}
+
+/// `Malformed` with a text of this package.
+export fn broken(what: str) -> HttpError { return HttpError.Malformed(String(what)) }
+
+/// `Unwritable` with a text of this package.
+export fn refused(why: str) -> HttpError { return HttpError.Unwritable(String(why)) }
+
+/// The text of an error.
+export fn describe(e: *HttpError) -> String {
+    switch *e {
+        case HttpError.Io(code) { return format("the stream failed with code {}", code) }
+        case HttpError.Closed { return String("the stream ended early") }
+        case HttpError.Malformed(what) { return format("malformed message: {}", &what) }
+        case HttpError.TargetTooLong { return String("the request line is too long") }
+        case HttpError.HeadTooLarge { return String("the head of the message is too large") }
+        case HttpError.BodyTooLarge { return String("the body is too large") }
+        case HttpError.UnsupportedCoding { return String("unsupported transfer coding") }
+        case HttpError.UnsupportedVersion { return String("unsupported HTTP version") }
+        case HttpError.Unusable { return String("the connection cannot be used again") }
+        case HttpError.Unwritable(why) { return format("cannot send: {}", &why) }
+        case HttpError.Url { return String("not an http:// or https:// URL") }
+    }
+}
+
+/// The status a server answers a request with that failed this way; 0 when there is nothing to answer.
+export fn statusFor(e: *HttpError) -> u16 {
+    switch *e {
+        case HttpError.Malformed(_) { return 400 }
+        case HttpError.TargetTooLong { return 414 }
+        case HttpError.HeadTooLarge { return 431 }
+        case HttpError.BodyTooLarge { return 413 }
+        case HttpError.UnsupportedCoding { return 501 }
+        case HttpError.UnsupportedVersion { return 505 }
+        case HttpError.Io(_), HttpError.Closed, HttpError.Unusable, HttpError.Unwritable, HttpError.Url { return 0 }
+    }
+}
+
+/// Whether the stream itself failed or ended: nothing more can be sent over it.
+export fn isStreamFailure(e: *HttpError) -> bool {
+    switch *e {
+        case HttpError.Io(_), HttpError.Closed { return true }
+        case HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge, HttpError.BodyTooLarge,
+            HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Unwritable, HttpError.Url {
+            return false
+        }
+    }
+}
+
+@test fn onlyARefusedRequestHasAStatus() {
+    local bad = broken("x")
+    local large = HttpError.HeadTooLarge
+    local closed = HttpError.Closed
+    local io = HttpError.Io(-5)
+    assert!(statusFor(&bad) == 400)
+    assert!(statusFor(&large) == 431)
+    assert!(statusFor(&closed) == 0)
+    assert!(describe(&io).equals("the stream failed with code -5"))
+    assert!(isStreamFailure(&io) && isStreamFailure(&closed) && !isStreamFailure(&bad))
+}

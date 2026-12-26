@@ -1,0 +1,561 @@
+// The client side of one HTTP/1 connection: one request at a time, its response, and whether another may follow. A state
+// machine over the reader and the writer; it does not know sockets or TLS.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "../error" import HttpError, broken, isStreamFailure
+from "../stream" import ByteStream, Wire, Upgraded
+from "../headers" import Headers
+from "../method" import methodText
+from "../message" import Request, Response, Version, BodySize
+from "framing" import Framing, responseFraming, keepsAlive
+from "read" import Limits, limits, readResponseHead, BodyReader
+from "write" import writeRequestHead, unwritable
+from "send" import BodyWriter, Sending
+
+define MAX_INTERIM = 16             // 1xx responses before the final one
+
+enum ClientState: u8 {
+    Ready           // no request is under way
+    Sending         // the body of a request
+    Waiting         // for the response
+    Receiving       // its body, or done with it
+    Upgraded        // the stream is no longer HTTP
+    Closed
+}
+
+export class ClientConnection {
+    limits: Limits
+    wire: Wire
+    writer: BodyWriter
+    reader: BodyReader
+    state: ClientState
+    method: String          // of the request under way
+    last: bool              // no request may follow this one
+    asksUpgrade: bool
+    expects: bool           // the request has `Expect: 100-continue`
+    early: Vec<Response>    // a final response that `awaitContinue` met
+
+    /// A connection over `stream`, which it borrows: the stream must outlive it. A response body has no limit but the one of
+    /// `limits.maxBody` that the caller sets.
+    fn init(self, stream: ByteStream) {
+        self.limits = limits(18446744073709551615)
+        self.wire = Wire(stream)
+        self.writer = BodyWriter()
+        self.reader = BodyReader()
+        self.state = ClientState.Ready
+        self.method = String()
+        self.last = false
+        self.asksUpgrade = false
+        self.expects = false
+        self.early = Vec<Response>()
+    }
+
+    /// Sends the head of a request whose body has the size `size`; `write` and `finish` follow. An unread response body is
+    /// read away first, within `limits.maxDrain`. The head goes out with the first of the body, or with `flush`.
+    fn start(self, request: *Request, size: BodySize) -> Result<bool, HttpError> {
+        if self.state == ClientState.Receiving {
+            local clean = self.reader.done() || !self.last && self.reader.drain(&self.wire, &self.limits, self.limits.maxDrain)
+            self.state = clean ? ClientState.Ready : ClientState.Closed
+        }
+        // Bytes that no request asked for would be taken as the next response.
+        if self.state == ClientState.Ready && (self.last || self.wire.buffered() > 0) { self.state = ClientState.Closed }
+        if self.state == ClientState.Sending || self.state == ClientState.Waiting {
+            return unwritable("the last request has no response yet")
+        }
+        if self.state != ClientState.Ready { return Result.Err(HttpError.Unusable) }
+
+        self.writer.pending.clear()
+        if methodText(&request.method) == "CONNECT" {
+            switch size {
+                case BodySize.Empty { }
+                case BodySize.Length, BodySize.Unknown { return unwritable("CONNECT has no body") }
+            }
+        }
+        local head = writeRequestHead(&self.writer.pending, request, size)
+        if head.isErr() {
+            self.writer.pending.clear()
+            return head
+        }
+        switch size {
+            case BodySize.Empty { self.writer.begin(Sending.Nothing) }
+            case BodySize.Length(n) { self.writer.begin(Sending.Length(n)) }
+            case BodySize.Unknown { self.writer.begin(Sending.Chunked) }
+        }
+        self.method.clear()
+        self.method.append(methodText(&request.method))
+        self.last = !keepsAlive(request.version, &request.headers)
+        self.asksUpgrade = request.version != Version.Http10 && request.headers.has("Upgrade") &&
+            request.headers.hasToken("Connection", "upgrade")
+        self.expects = request.headers.hasToken("Expect", "100-continue")
+        self.early.clear()
+        self.state = ClientState.Sending
+        return Result.Ok(true)
+    }
+
+    /// Sends a part of the request body. After an `Io` error `readResponse` can still give an answer the server sent early.
+    fn write(self, data: *String) -> Result<bool, HttpError> { return self.write(data.asStr()) }
+
+    /// The same for a literal.
+    fn write(self, data: str) -> Result<bool, HttpError> {
+        if self.state != ClientState.Sending { return unwritable("no request body is being sent") }
+        return self.broke(self.writer.write(&self.wire, data))
+    }
+
+    /// Sends what is collected, for a body that is produced over time.
+    fn flush(self) -> Result<bool, HttpError> {
+        if self.state != ClientState.Sending { return unwritable("no request body is being sent") }
+        return self.broke(self.writer.flush(&self.wire))
+    }
+
+    /// Ends the request.
+    fn finish(self) -> Result<bool, HttpError> { return self.finishWith(&Headers()) }
+
+    /// Ends a request with trailer fields, which only a body of `BodySize.Unknown` can carry.
+    fn finishWith(self, trailers: *Headers) -> Result<bool, HttpError> {
+        if self.state != ClientState.Sending { return unwritable("no request body is being sent") }
+        local done = self.broke(self.writer.finish(&self.wire, trailers))
+        if done.isOk() { self.state = ClientState.Waiting }
+        return done
+    }
+
+    /// A failed write ends the reuse of the connection.
+    fn broke(self, result: Result<bool, HttpError>) -> Result<bool, HttpError> {
+        switch result {
+            case Result.Ok(value) { return Result.Ok(value) }
+            case Result.Err(e) {
+                if isStreamFailure(&e) { self.last = true }
+                return Result.Err(e)
+            }
+        }
+    }
+
+    /// Sends the head of a request with `Expect: 100-continue` and waits for the server: true when the body should be sent,
+    /// false when the final response came instead, which `readResponse` gives. An `Io` error before any byte of an answer
+    /// leaves the connection as it was, so a caller whose stream timed out may send the body anyway.
+    fn awaitContinue(self) -> Result<bool, HttpError> {
+        if self.state != ClientState.Sending || !self.expects { return unwritable("no 100-continue was asked for") }
+        self.broke(self.writer.flush(&self.wire))?
+        if self.wire.buffered() == 0 {
+            if self.wire.fill()? == 0 {
+                self.state = ClientState.Closed
+                return Result.Err(HttpError.Closed)
+            }
+        }
+        for i in 0..MAX_INTERIM {
+            local got = readResponseHead(&self.wire, &self.limits)
+            if got.isErr() {
+                self.state = ClientState.Closed
+                return Result.Err(got.unwrapErr())
+            }
+            local response = got.unwrap()
+            if response.status == 100 { return Result.Ok(true) }
+            if response.status == 101 || response.status >= 200 {
+                self.early.push(response)
+                self.last = true            // the announced body is not sent
+                return Result.Ok(false)
+            }
+        }
+        self.state = ClientState.Closed
+        return Result.Err(broken("too many interim responses"))
+    }
+
+    /// The final response of the request; its body is then read with `read` or `readAll`. Interim responses are passed over.
+    /// Asked before the request body is complete, it gives up the body and the connection ends after this exchange.
+    fn readResponse(self) -> Result<Response, HttpError> {
+        if self.state == ClientState.Sending {
+            if self.writer.complete() {
+                local done = self.finish()
+                if done.isErr() { self.last = true }
+            } else {
+                local ignored = self.writer.flush(&self.wire)       // the server may have answered and closed
+                self.last = true
+            }
+            self.state = ClientState.Waiting
+        }
+        if self.state != ClientState.Waiting { return Result.Err(HttpError.Unusable) }
+        local got = self.receive()
+        if got.isErr() { self.state = ClientState.Closed }
+        return got
+    }
+
+    fn receive(self) -> Result<Response, HttpError> {
+        if !self.early.isEmpty() { return self.accept(self.early.pop()) }
+        for i in 0..MAX_INTERIM {
+            local response = readResponseHead(&self.wire, &self.limits)?
+            if response.status >= 200 || response.status == 101 { return self.accept(response) }
+        }
+        return Result.Err(broken("too many interim responses"))
+    }
+
+    fn accept(self, response: Response) -> Result<Response, HttpError> {
+        if response.status == 101 {
+            if !self.asksUpgrade { return Result.Err(broken("101 that was not asked for")) }
+            if response.version == Version.Http10 || !response.headers.has("Upgrade") {
+                return Result.Err(broken("101 without an upgrade"))
+            }
+            self.state = ClientState.Upgraded
+            return Result.Ok(response)
+        }
+        if self.method.equals("CONNECT") && response.ok() {
+            self.state = ClientState.Upgraded
+            return Result.Ok(response)
+        }
+        local framing = responseFraming(self.method.asStr(), &response)?
+        switch framing {
+            case Framing.UntilClose { self.last = true }
+            case Framing.Empty, Framing.Length, Framing.Chunked { }
+        }
+        // Both framing fields at once is how messages are smuggled: the connection is not used again.
+        if !keepsAlive(response.version, &response.headers) ||
+            response.headers.has("Transfer-Encoding") && response.headers.has("Content-Length") {
+            self.last = true
+        }
+        self.reader.start(framing, &self.limits)?
+        self.state = ClientState.Receiving
+        return Result.Ok(response)
+    }
+
+    /// Appends at least one and at most `max` bytes of the response body to `out`: the count, 0 at its end.
+    fn read(self, out: *String, max: usize) -> Result<usize, HttpError> {
+        if self.state == ClientState.Upgraded { return Result.Ok(0) }
+        if self.state != ClientState.Receiving { return Result.Err(HttpError.Unusable) }
+        local got = self.reader.read(&self.wire, &self.limits, out, max)
+        if got.isErr() { self.last = true }
+        return got
+    }
+
+    /// The rest of the response body, `BodyTooLarge` when it is over `max` bytes.
+    fn readAll(self, max: usize) -> Result<String, HttpError> {
+        local out = String()
+        if self.state == ClientState.Upgraded { return Result.Ok(out) }
+        if self.state != ClientState.Receiving { return Result.Err(HttpError.Unusable) }
+        local all = self.reader.readAll(&self.wire, &self.limits, &out, max)
+        if all.isErr() {
+            self.last = true
+            return Result.Err(all.unwrapErr())
+        }
+        return Result.Ok(out)
+    }
+
+    /// The trailer fields of the response, complete once its body was read to the end.
+    fn trailers(self) -> *Headers { return &self.reader.trailers }
+
+    /// Sends a whole request and gives the response head.
+    fn send(self, request: *Request, body: *String) -> Result<Response, HttpError> { return self.send(request, body.asStr()) }
+
+    /// The same for a literal.
+    fn send(self, request: *Request, body: str) -> Result<Response, HttpError> {
+        self.start(request, body.len == 0 ? BodySize.Empty : BodySize.Length(body.len as u64))?
+        local sent = self.write(body)
+        if sent.isOk() { sent = self.finish() }
+        if sent.isErr() {
+            // The server may have refused the request and closed while the body was on its way.
+            local early = self.readResponse()
+            if early.isOk() { return early }
+            return Result.Err(sent.unwrapErr())
+        }
+        return self.readResponse()
+    }
+
+    /// Whether another request may follow with nothing left to read.
+    fn isReusable(self) -> bool {
+        if self.last || self.wire.buffered() > 0 { return false }
+        return self.state == ClientState.Ready || self.state == ClientState.Receiving && self.reader.done()
+    }
+
+    /// Whether the response switched the stream to another protocol (101, or 2xx to CONNECT).
+    fn isUpgraded(self) -> bool { return self.state == ClientState.Upgraded }
+
+    /// After an upgrade, once: the stream of the new protocol, with the bytes that were already received in front. None when
+    /// there was no upgrade or it was taken. The connection does not touch the stream again.
+    fn upgrade(self) -> Option<Upgraded> {
+        if self.state != ClientState.Upgraded { return Option.None }
+        self.state = ClientState.Closed
+        return Option.Some(Upgraded(self.wire.stream, self.wire.take(self.wire.buffered())))
+    }
+}
+
+#if test
+from "std/testing/assert" import assert
+from "../fake" import FakeStream
+from "../method" import Method
+from "parse" import refusal
+
+fn get(target: str) -> Request {
+    local request = Request(Method.Get, target)
+    request.authority.append("h")
+    return request
+}
+
+/// Sends a GET and gives "status body", or the refusal.
+fn exchange(client: *ClientConnection, request: *Request) -> String {
+    local got = client.send(request, "")
+    if got.isErr() { return refusal(got) }
+    local response = got.unwrap()
+    local body = client.readAll(1000000)
+    if body.isErr() { return refusal(body) }
+    local out = String()
+    appendDecimal(&out, response.status as u64)
+    out.push(b' ')
+    out.append(body.unwrap())
+    return out
+}
+
+fn answered(input: str) -> String {
+    local fake = FakeStream(input)
+    local client = ClientConnection(fake)
+    return exchange(&client, &get("/"))
+}
+
+from "write" import appendDecimal
+#endif
+
+@test fn aResponseSplitAtAnyByteReadsTheSame() {
+    local input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    for cut in 0..input.len {
+        local fake = FakeStream(input)
+        fake.cut = cut
+        local client = ClientConnection(fake)
+        assert!(exchange(&client, &get("/")).equals("200 hello"))
+        assert!(client.isReusable())
+    }
+}
+
+@test fn aResponseThatEndsEarlyIsAnError() {
+    local input = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    for cut in 0..input.len {
+        local fake = FakeStream(input[0..cut])
+        local client = ClientConnection(fake)
+        assert!(exchange(&client, &get("/")).equals("the stream ended early"))
+        assert!(!client.isReusable())
+        assert!(client.start(&get("/"), BodySize.Empty).isErr())
+    }
+}
+
+@test fn aStreamFailureKeepsItsCode() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\n")
+    fake.failWith = -110
+    local client = ClientConnection(fake)
+    assert!(exchange(&client, &get("/")).equals("the stream failed with code -110"))
+}
+
+@test fn responsesFollowEachOtherOnOneConnection() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+    local client = ClientConnection(fake)
+    assert!(exchange(&client, &get("/1")).equals("200 a"))
+    fake.feed("HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nb")
+    assert!(exchange(&client, &get("/2")).equals("201 b"))
+    assert!(fake.sent().equals("GET /1 HTTP/1.1\r\nHost: h\r\n\r\nGET /2 HTTP/1.1\r\nHost: h\r\n\r\n"))
+}
+
+@test fn bytesThatNoRequestAskedForEndTheConnection() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+    local client = ClientConnection(fake)
+    assert!(exchange(&client, &get("/")).equals("200 "))
+    assert!(!client.isReusable())
+    assert!(exchange(&client, &get("/")).equals("the connection cannot be used again"))
+}
+
+@test fn interimResponsesArePassedOver() {
+    assert!(answered("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").equals("200 ok"))
+    local many = String()
+    for i in 0..40 { many.append("HTTP/1.1 100 Continue\r\n\r\n") }
+    assert!(answered(many.asStr()).equals("malformed message: too many interim responses"))
+}
+
+@test fn aBodyWithoutLengthEndsWithTheStream() {
+    local fake = FakeStream("HTTP/1.0 200 OK\r\n\r\nall of it")
+    fake.step = 2
+    local client = ClientConnection(fake)
+    assert!(exchange(&client, &get("/")).equals("200 all of it"))
+    assert!(!client.isReusable())
+}
+
+@test fn headAndNotModifiedHaveNoBody() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
+    local client = ClientConnection(fake)
+    local head = Request(Method.Head, "/")
+    head.authority.append("h")
+    assert!(exchange(&client, &head).equals("200 "))
+    assert!(client.isReusable())
+    fake.feed("HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n")
+    assert!(exchange(&client, &get("/")).equals("304 "))
+    fake.feed("HTTP/1.1 204 No Content\r\n\r\n")
+    assert!(exchange(&client, &get("/")).equals("204 "))
+    assert!(client.isReusable())
+}
+
+@test fn theServerOrTheRequestCanEndTheConnection() {
+    for input in ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"] {
+        local fake = FakeStream(*input)
+        local client = ClientConnection(fake)
+        assert!(exchange(&client, &get("/")).equals("200 "))
+        assert!(!client.isReusable())
+        assert!(client.start(&get("/"), BodySize.Empty).isErr())
+    }
+    local fake = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    local client = ClientConnection(fake)
+    local request = get("/")
+    request.headers.add("Connection", "close")
+    assert!(exchange(&client, &request).equals("200 "))
+    assert!(!client.isReusable())
+}
+
+@test fn aSmugglingResponseIsRefused() {
+    assert!(answered("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab").equals("malformed message: different Content-Length values"))
+    assert!(answered("HTTP/1.1 200 OK\r\nContent-Length : 1\r\n\r\na").equals("malformed message: invalid field name"))
+    assert!(answered("HTTP/1.1 200 OK\r\nX: a\r\n folded\r\n\r\n").equals("malformed message: field line without a colon"))
+    assert!(answered("HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n").equals("malformed message: bare LF"))
+    assert!(answered("HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n").equals("malformed message: control byte in a field value"))
+    assert!(answered("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").equals("malformed message: Transfer-Encoding in HTTP/1.0"))
+}
+
+@test fn anUnreadBodyIsDrainedWithinItsBound() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+    local client = ClientConnection(fake)
+    assert!(client.send(&get("/"), "").isOk())
+    assert!(!client.isReusable())
+    client.start(&get("/"), BodySize.Empty).unwrap()
+    client.finish().unwrap()
+    fake.feed("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+    assert!(client.readResponse().unwrap().status == 201)
+
+    local large = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+    local bounded = ClientConnection(large)
+    bounded.limits.maxDrain = 4
+    assert!(bounded.send(&get("/"), "").isOk())
+    assert!(refusal(bounded.start(&get("/"), BodySize.Empty)).equals("the connection cannot be used again"))
+}
+
+@test fn aBodyIsSentInChunksAndWithItsLength() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    fake.writeStep = 3
+    local client = ClientConnection(fake)
+    local request = Request(Method.Post, "/u")
+    request.authority.append("h")
+    client.start(&request, BodySize.Unknown).unwrap()
+    client.write("abc").unwrap()
+    client.write("de").unwrap()
+    local trailers = Headers()
+    trailers.add("Digest", "z")
+    client.finishWith(&trailers).unwrap()
+    assert!(client.readResponse().unwrap().ok())
+    assert!(fake.sent().equals("POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nDigest: z\r\n\r\n"))
+    fake.feed("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert!(client.send(&request, "hi").unwrap().ok())
+    assert!(fake.sent().equals("POST /u HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nhi"))
+}
+
+@test fn theBodyWaitsForContinue() {
+    local fake = FakeStream("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    local client = ClientConnection(fake)
+    local request = Request(Method.Put, "/")
+    request.authority.append("h")
+    request.headers.add("Expect", "100-continue")
+    client.start(&request, BodySize.Length(2)).unwrap()
+    assert!(client.awaitContinue().unwrap())
+    assert!(fake.sent().endsWith("Content-Length: 2\r\n\r\n"))
+    client.write("hi").unwrap()
+    client.finish().unwrap()
+    assert!(client.readResponse().unwrap().ok() && client.isReusable())
+}
+
+@test fn aRefusalInsteadOfContinueSendsNoBody() {
+    local fake = FakeStream("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
+    local client = ClientConnection(fake)
+    local request = Request(Method.Put, "/")
+    request.authority.append("h")
+    request.headers.add("Expect", "100-continue")
+    client.start(&request, BodySize.Length(2)).unwrap()
+    assert!(!client.awaitContinue().unwrap())
+    assert!(client.readResponse().unwrap().status == 413)
+    assert!(!client.isReusable())
+    assert!(!fake.sent().endsWith("hi"))
+}
+
+@test fn aTimeoutBeforeContinueLeavesTheRequestOpen() {
+    local fake = FakeStream("")
+    fake.failWith = -110
+    local client = ClientConnection(fake)
+    local request = Request(Method.Put, "/")
+    request.authority.append("h")
+    request.headers.add("Expect", "100-continue")
+    client.start(&request, BodySize.Length(2)).unwrap()
+    assert!(client.awaitContinue().isErr())
+    assert!(client.write("hi").isOk() && client.finish().isOk())
+}
+
+@test fn anAnswerThatCameBeforeTheWriteFailedIsRead() {
+    local fake = FakeStream("HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    fake.writeLimit = 10
+    local client = ClientConnection(fake)
+    local request = Request(Method.Post, "/")
+    request.authority.append("h")
+    local body = String(100000, b'x')
+    assert!(client.send(&request, &body).unwrap().status == 413)
+    assert!(!client.isReusable())
+}
+
+@test fn anUpgradeHandsTheStreamBack() {
+    local fake = FakeStream("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\nFRAME")
+    local client = ClientConnection(fake)
+    local request = get("/ws")
+    request.headers.add("Connection", "Upgrade")
+    request.headers.add("Upgrade", "websocket")
+    assert!(client.send(&request, "").unwrap().status == 101)
+    assert!(client.isUpgraded() && !client.isReusable())
+    fake.feed("+MORE")
+    local upgraded = client.upgrade().unwrap()
+    assert!(client.upgrade().isNone() && client.start(&get("/"), BodySize.Empty).isErr())
+    local got = String()
+    while upgraded.read(&got, 4) > 0 { }
+    assert!(got.equals("FRAME+MORE"))
+    fake.sent()
+    assert!(upgraded.write("out") == 3 && fake.sent().equals("out"))
+}
+
+@test fn aRefusedUpgradeLeavesTheConnectionUsable() {
+    local fake = FakeStream("HTTP/1.1 426 Upgrade Required\r\nContent-Length: 2\r\n\r\nno")
+    local client = ClientConnection(fake)
+    local request = get("/ws")
+    request.headers.add("Connection", "keep-alive, Upgrade")
+    request.headers.add("Upgrade", "websocket")
+    assert!(exchange(&client, &request).equals("426 no"))
+    assert!(!client.isUpgraded() && client.upgrade().isNone() && client.isReusable())
+    fake.feed("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ny")
+    assert!(exchange(&client, &get("/next")).equals("200 y"))
+}
+
+@test fn anOldRequestCannotBeUpgraded() {
+    local fake = FakeStream("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n")
+    local client = ClientConnection(fake)
+    local request = get("/")
+    request.version = Version.Http10
+    request.headers.add("Connection", "Upgrade")
+    request.headers.add("Upgrade", "x")
+    assert!(exchange(&client, &request).equals("malformed message: 101 that was not asked for"))
+}
+
+@test fn connectHasNoBody() {
+    local fake = FakeStream("")
+    local client = ClientConnection(fake)
+    local request = Request(Method.Connect, "h:443")
+    request.authority.append("h:443")
+    assert!(refusal(client.start(&request, BodySize.Length(1))).equals("cannot send: CONNECT has no body"))
+}
+
+@test fn aSwitchThatWasNotAskedForIsRefused() {
+    assert!(answered("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n").equals("malformed message: 101 that was not asked for"))
+}
+
+@test fn aTunnelIsOpenAfterASuccessfulConnect() {
+    local fake = FakeStream("HTTP/1.1 200 OK\r\n\r\ntunnel")
+    local client = ClientConnection(fake)
+    local request = Request(Method.Connect, "h:443")
+    request.authority.append("h:443")
+    assert!(client.send(&request, "").unwrap().ok())
+    assert!(client.isUpgraded() && client.upgrade().unwrap().takeBuffered().equals("tunnel"))
+}

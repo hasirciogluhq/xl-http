@@ -1,0 +1,96 @@
+// The heads of a request and of a response, the same for every HTTP version. Bodies are not part of them: a connection streams
+// them, and `BodySize` says how much of one is coming.
+from "std/str/string" import String
+from "std/testing/assert" import assert
+from "method" import Method
+from "headers" import Headers
+from "url" import Url
+
+export enum Version: u8 {
+    Http10
+    Http11
+    Http2
+    Http3
+}
+
+/// What a sender knows about a body before it sends it.
+export enum BodySize {
+    /// No body.
+    Empty
+    /// Exactly this many bytes.
+    Length(u64)
+    /// Any number of bytes; the end is marked when it comes.
+    Unknown
+}
+
+export class Request {
+    method: Method
+    /// The request target: `/path?query`, `*`, an absolute URL, or `host:port` for CONNECT.
+    target: String
+    /// "http" or "https"; "" when the request does not say, as an HTTP/1 request with a path only.
+    scheme: String
+    /// `host[:port]` the request is for; "" when unknown. A server fills it from the request, whatever the version.
+    authority: String
+    /// The version a received request came with. A client connection sends its own.
+    version: Version
+    headers: Headers
+
+    fn init(self, method: Method, target: *String) {
+        self.method = method
+        self.target = target.clone()
+        self.scheme = String()
+        self.authority = String()
+        self.version = Version.Http11
+        self.headers = Headers()
+    }
+
+    /// The same for a target written as a literal.
+    fn init(self, method: Method, target: str) {
+        self.method = method
+        self.target = String(target)
+        self.scheme = String()
+        self.authority = String()
+        self.version = Version.Http11
+        self.headers = Headers()
+    }
+
+    /// A request for `url`, with its target, scheme and authority.
+    static fn forUrl(method: Method, url: *Url) -> Request {
+        local request = Request(method, &url.target)
+        request.scheme.append(url.https ? "https" : "http")
+        request.authority = url.authority()
+        return request
+    }
+}
+
+export class Response {
+    status: u16
+    /// The reason phrase of HTTP/1. Empty when writing means the registered one.
+    reason: String
+    /// The version a received response came with. A server connection sends its own.
+    version: Version
+    headers: Headers
+
+    fn init(self, status: u16) {
+        self.status = status
+        self.reason = String()
+        self.version = Version.Http11
+        self.headers = Headers()
+    }
+
+    /// True for a 2xx status.
+    fn ok(self) -> bool { return self.status >= 200 && self.status < 300 }
+}
+
+@test fn aRequestForAUrlKnowsWhereItGoes() {
+    local url = Url.parse("https://example.com:81/a?b").unwrap()
+    local request = Request.forUrl(Method.Get, &url)
+    assert!(request.target.equals("/a?b"))
+    assert!(request.scheme.equals("https") && request.authority.equals("example.com:81"))
+    assert!(request.version == Version.Http11)
+}
+
+@test fn onlyATwoHundredIsOk() {
+    assert!(Response(200).ok() && Response(299).ok())
+    assert!(!Response(199).ok() && !Response(300).ok())
+}

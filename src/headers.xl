@@ -1,0 +1,108 @@
+// An ordered list of header fields (RFC 9110 section 5). Names compare without case; a name may repeat.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+from "text" import listHas
+
+export class Field {
+    name: String
+    value: String
+
+    fn init(self, name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+}
+
+/// The fields in the order they were added or received. Nothing is checked here: what may be sent is checked when it is written.
+/// The forms that take `str` are for names and values that are written as literals.
+export class Headers {
+    items: Vec<Field>
+
+    fn init(self) { self.items = Vec<Field>() }
+
+    fn add(self, name: str, value: str) { self.items.push(Field(String(name), String(value))) }
+    fn add(self, name: str, value: *String) { self.add(name, value.asStr()) }
+    fn add(self, name: *String, value: *String) { self.add(name.asStr(), value.asStr()) }
+
+    /// Replaces every value of `name` with `value`.
+    fn set(self, name: str, value: str) {
+        self.remove(name)
+        self.add(name, value)
+    }
+
+    fn set(self, name: str, value: *String) { self.set(name, value.asStr()) }
+    fn set(self, name: *String, value: *String) { self.set(name.asStr(), value.asStr()) }
+
+    fn remove(self, name: str) { self.items.retain(|field: *Field| !field.name.equalsIgnoreCase(name)) }
+    fn remove(self, name: *String) { self.remove(name.asStr()) }
+
+    /// A copy of the first value of `name`.
+    fn get(self, name: *String) -> Option<String> { return self.get(name.asStr()) }
+
+    fn get(self, name: str) -> Option<String> {
+        for field in self.items {
+            if field.name.equalsIgnoreCase(name) { return Option.Some(field.value.clone()) }
+        }
+        return Option.None
+    }
+
+    fn has(self, name: str) -> bool { return self.count(name) > 0 }
+    fn has(self, name: *String) -> bool { return self.count(name.asStr()) > 0 }
+
+    /// The number of fields called `name`.
+    fn count(self, name: *String) -> usize { return self.count(name.asStr()) }
+
+    fn count(self, name: str) -> usize {
+        local n: usize = 0
+        for field in self.items {
+            if field.name.equalsIgnoreCase(name) { n++ }
+        }
+        return n
+    }
+
+    /// Whether a comma-separated field, in all its lines, has the member `token`, such as `Connection` and `close`.
+    fn hasToken(self, name: *String, token: *String) -> bool { return self.hasToken(name.asStr(), token.asStr()) }
+
+    fn hasToken(self, name: str, token: str) -> bool {
+        for field in self.items {
+            if field.name.equalsIgnoreCase(name) && listHas(field.value.asStr(), token) { return true }
+        }
+        return false
+    }
+
+    /// The number of fields.
+    fn length(self) -> usize { return self.items.length() }
+
+    fn clone(self) -> Headers {
+        local copy = Headers()
+        for field in self.items { copy.add(field.name.asStr(), field.value.asStr()) }
+        return copy
+    }
+}
+
+@test fn namesCompareWithoutCaseAndKeepTheirOrder() {
+    local headers = Headers()
+    headers.add("Set-Cookie", "a=1")
+    headers.add("X", "y")
+    headers.add("set-cookie", "b=2")
+    assert!(headers.length() == 3 && headers.count("SET-COOKIE") == 2)
+    assert!(headers.get("set-cookie").unwrap().equals("a=1"))
+    assert!(headers.items.get(2).value.equals("b=2"))
+    headers.set("Set-Cookie", "c=3")
+    assert!(headers.length() == 2 && headers.count("set-cookie") == 1)
+    headers.remove("x")
+    assert!(!headers.has("X") && headers.get("X").isNone())
+}
+
+@test fn aTokenIsFoundInAnyLineOfAList() {
+    local headers = Headers()
+    assert!(!headers.hasToken("Connection", "close"))
+    headers.add("Connection", "upgrade")
+    headers.add("connection", "a, CLOSE")
+    assert!(headers.hasToken("Connection", "close") && headers.hasToken("Connection", "Upgrade"))
+    local copy = headers.clone()
+    headers.remove("Connection")
+    assert!(copy.length() == 2)
+}

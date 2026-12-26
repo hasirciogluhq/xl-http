@@ -1,0 +1,112 @@
+// The small grammar of RFC 9110 that heads are made of: tokens, field values, lists and numbers.
+from "std/str/string" import String
+from "std/str/compare" import equalIgnoreCase
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+
+// The bytes of a `token` as two bit sets, for 0..63 and 64..127: a lookup without a table or a loop.
+const TOKEN_LOW: u64 = 0x03ff6cfa00000000
+const TOKEN_HIGH: u64 = 0x57ffffffc7fffffe
+
+fn isTokenByte(b: u8) -> bool {
+    if b < 64 { return (TOKEN_LOW >> b as u64) & 1 != 0 }
+    if b < 128 { return (TOKEN_HIGH >> (b - 64) as u64) & 1 != 0 }
+    return false
+}
+
+@test fn theBitSetsAreTheTokenBytes() {
+    for i in 0..256 {
+        local b = i as u8
+        local expected = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9'
+        for mark in "!#$%&'*+-.^_`|~" {
+            if mark == b { expected = true }
+        }
+        assert!(isTokenByte(b) == expected)
+    }
+}
+
+/// True for a method or a field name (`token`, RFC 9110 section 5.6.2).
+export fn isToken(text: str) -> bool {
+    for b in text {
+        if !isTokenByte(b) { return false }
+    }
+    return text.len > 0
+}
+
+@test fn aTokenHoldsNoSeparators() {
+    assert!(isToken("X-Amz-Date"))
+    for bad in ["", "a b", "a:", "a ", " a", "a\r\n", "a\0", "é"] { assert!(!isToken(*bad)) }
+}
+
+/// True when `text` may stand in a field value or a reason phrase: no control byte but the tab, so that nothing in it can end a line
+/// (RFC 9110 section 5.5).
+export fn isFieldText(text: str) -> bool {
+    for b in text {
+        if b < 32 && b != b'\t' || b == 127 { return false }
+    }
+    return true
+}
+
+@test fn fieldTextHoldsNoLineBreak() {
+    assert!(isFieldText("a\tb é"))
+    assert!(isFieldText(""))
+    for bad in ["a\r", "a\n", "a\0", "\x7f", "a\x01"] { assert!(!isFieldText(*bad)) }
+}
+
+/// True for a request target: visible ASCII only, at least one byte.
+export fn isTarget(text: str) -> bool {
+    for b in text {
+        if b <= 32 || b >= 127 { return false }
+    }
+    return text.len > 0
+}
+
+fn isBlankByte(b: u8) -> bool { return b == b' ' || b == b'\t' }
+
+/// `text` without the spaces and tabs around it (`OWS`). A view of the same bytes.
+export fn trimOws(text: str) -> str {
+    local first: usize = 0
+    local last = text.len
+    while first < last && isBlankByte(text[first]) { first++ }
+    while last > first && isBlankByte(text[last - 1]) { last-- }
+    return text[first..last]
+}
+
+/// True when the comma-separated `list` has the member `token`, in any case (RFC 9110 section 5.6.1).
+export fn listHas(list: str, token: str) -> bool {
+    local start: usize = 0
+    for i in 0..=list.len {
+        if i < list.len && list[i] != b',' { continue }
+        if equalIgnoreCase(trimOws(list[start..i]), token) { return true }
+        start = i + 1
+    }
+    return false
+}
+
+@test fn aListMemberIsAWholeWord() {
+    assert!(listHas("keep-alive, Close", "close"))
+    assert!(listHas("upgrade", "Upgrade"))
+    assert!(!listHas("closed, x-close", "close"))
+    assert!(!listHas("", "close"))
+}
+
+/// A run of ASCII digits as a number. None for an empty text, any other byte, or a number over `u64`.
+export fn parseDecimal(text: str) -> Option<u64> {
+    if text.len == 0 { return Option.None }
+    local value: u64 = 0
+    for b in text {
+        if b < b'0' || b > b'9' { return Option.None }
+        local digit = (b - b'0') as u64
+        if value > (18446744073709551615 - digit) / 10 { return Option.None }
+        value = value * 10 + digit
+    }
+    return Option.Some(value)
+}
+
+@test fn aNumberIsDigitsOnlyAndDoesNotWrap() {
+    assert!(parseDecimal("0").unwrapOr(9) == 0)
+    assert!(parseDecimal("18446744073709551615").unwrapOr(0) == 18446744073709551615)
+    for bad in ["", "-1", "+1", "1 ", "0x1", "1,1", "18446744073709551616", "99999999999999999999"] {
+        assert!(parseDecimal(*bad).isNone())
+    }
+}

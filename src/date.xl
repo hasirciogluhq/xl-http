@@ -1,0 +1,134 @@
+// HTTP dates (RFC 9110 section 5.6.7): written in the IMF-fixdate form, read in all three forms.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/option" import Option
+from "std/time/date" import civilFromDays, daysFromCivil, daysInMonth
+from "std/testing/assert" import assert
+
+const DAY_NAMES = "SunMonTueWedThuFriSat"
+const MONTH_NAMES = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+fn padded(out: *String, value: i64, width: usize) {
+    local digits = format("{}", value)
+    for i in digits.length()..width { out.push(b'0') }
+    out.append(&digits)
+}
+
+/// `seconds` since 1970 as "Sun, 06 Nov 1994 08:49:37 GMT". A time before 1970 reads as 1970.
+export fn httpDate(seconds: i64) -> String {
+    local t: i64 = seconds < 0 ? 0 : seconds
+    local days = t / 86400
+    local rest = t % 86400
+    local date = civilFromDays(days)
+    local weekday = ((days + 4) % 7) as usize
+    local month = (date.month - 1) as usize
+    local out = String(DAY_NAMES[weekday * 3..weekday * 3 + 3])
+    out.append(", ")
+    padded(&out, date.day as i64, 2)
+    out.push(b' ')
+    out.append(MONTH_NAMES[month * 3..month * 3 + 3])
+    out.push(b' ')
+    padded(&out, date.year as i64, 4)
+    out.push(b' ')
+    padded(&out, rest / 3600, 2)
+    out.push(b':')
+    padded(&out, rest % 3600 / 60, 2)
+    out.push(b':')
+    padded(&out, rest % 60, 2)
+    out.append(" GMT")
+    return out
+}
+
+@test fn theDateHasTheFixedForm() {
+    assert!(httpDate(784111777).equals("Sun, 06 Nov 1994 08:49:37 GMT"))
+    assert!(httpDate(0).equals("Thu, 01 Jan 1970 00:00:00 GMT"))
+    assert!(httpDate(-1).equals("Thu, 01 Jan 1970 00:00:00 GMT"))
+}
+
+/// The `count` digits at `start` as a number, or -1.
+fn digitsAt(text: str, start: usize, count: usize) -> i64 {
+    if start + count > text.len { return -1 }
+    local value: i64 = 0
+    for i in start..start + count {
+        if text[i] < b'0' || text[i] > b'9' { return -1 }
+        value = value * 10 + (text[i] - b'0') as i64
+    }
+    return value
+}
+
+/// 1 for "Jan" at `start`, 0 when no month is named there.
+fn monthAt(text: str, start: usize) -> i64 {
+    if start + 3 > text.len { return 0 }
+    for i in 0..12 as usize {
+        if text[start..start + 3] == MONTH_NAMES[i * 3..i * 3 + 3] { return i as i64 + 1 }
+    }
+    return 0
+}
+
+/// "08:49:37" at `start` as seconds of the day, or -1. A leap second is allowed.
+fn clockAt(text: str, start: usize) -> i64 {
+    if start + 8 > text.len || text[start + 2] != b':' || text[start + 5] != b':' { return -1 }
+    local hour = digitsAt(text, start, 2)
+    local minute = digitsAt(text, start + 3, 2)
+    local second = digitsAt(text, start + 6, 2)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return -1 }
+    return hour * 3600 + minute * 60 + second
+}
+
+fn seconds(year: i64, month: i64, day: i64, clock: i64) -> Option<i64> {
+    if year < 0 || month == 0 || day < 1 || clock < 0 { return Option.None }
+    if day > daysInMonth(year, month as i32) as i64 { return Option.None }
+    return Option.Some(daysFromCivil(year, month as i32, day as i32) * 86400 + clock)
+}
+
+/// The seconds since 1970 of an `HTTP-date`: IMF-fixdate, the obsolete RFC 850 form or the one of asctime. None for any other
+/// text. `currentYear` decides the century of the two-digit year of RFC 850: a year more than 50 years ahead is in the past.
+/// The day name is not checked against the date.
+export fn parseHttpDate(text: *String, currentYear: i64) -> Option<i64> { return parseHttpDate(text.asStr(), currentYear) }
+
+/// The same for a literal.
+export fn parseHttpDate(text: str, currentYear: i64) -> Option<i64> {
+    // "Sun, 06 Nov 1994 08:49:37 GMT"
+    if text.len == 29 && text[3] == b',' && text[4] == b' ' && text[7] == b' ' && text[11] == b' ' && text[16] == b' ' {
+        if text[25..29] != " GMT" { return Option.None }
+        return seconds(digitsAt(text, 12, 4), monthAt(text, 8), digitsAt(text, 5, 2), clockAt(text, 17))
+    }
+    // "Sun Nov  6 08:49:37 1994"
+    if text.len == 24 && text[3] == b' ' && text[7] == b' ' && text[10] == b' ' && text[19] == b' ' {
+        local day = text[8] == b' ' ? digitsAt(text, 9, 1) : digitsAt(text, 8, 2)
+        return seconds(digitsAt(text, 20, 4), monthAt(text, 4), day, clockAt(text, 11))
+    }
+    // "Sunday, 06-Nov-94 08:49:37 GMT"
+    local comma: usize = 0
+    while comma < text.len && text[comma] != b',' { comma++ }
+    if comma < 6 || comma > 9 || text.len != comma + 24 { return Option.None }
+    local at = comma + 2
+    if text[comma + 1] != b' ' || text[at + 2] != b'-' || text[at + 6] != b'-' || text[at + 9] != b' ' { return Option.None }
+    if text[at + 18..text.len] != " GMT" { return Option.None }
+    local two = digitsAt(text, at + 7, 2)
+    if two < 0 { return Option.None }
+    local year = currentYear - currentYear % 100 + two
+    if year > currentYear + 50 { year -= 100 }
+    return seconds(year, monthAt(text, at + 3), digitsAt(text, at, 2), clockAt(text, at + 10))
+}
+
+@test fn allThreeFormsNameTheSameTime() {
+    for text in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+        assert!(parseHttpDate(*text, 2026).unwrap() == 784111777)
+    }
+}
+
+@test fn aTwoDigitYearFarAheadIsInThePast() {
+    assert!(parseHttpDate("Friday, 01-Jan-77 00:00:00 GMT", 2026).unwrap() == 220924800)
+    assert!(parseHttpDate("Wednesday, 01-Jan-75 00:00:00 GMT", 2026).unwrap() == 3313526400)
+}
+
+@test fn whatIsNoDateIsRefused() {
+    for bad in [
+        "", "Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 32 Nov 1994 08:49:37 GMT", "Sun, 29 Feb 1995 08:49:37 GMT",
+        "Sun, 06 Nix 1994 08:49:37 GMT", "Sun, 06 Nov 1994 24:00:00 GMT", "Sun, 6 Nov 1994 08:49:37 GMT",
+        "06 Nov 1994", "Sunday, 06-Nov-1994 08:49:37 GMT", "Sun Nov 36 08:49:37 1994",
+    ] {
+        assert!(parseHttpDate(*bad, 2026).isNone())
+    }
+}

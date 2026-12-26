@@ -1,0 +1,58 @@
+// An in-memory `ByteStream` for the tests: it gives out a prepared input in pieces and keeps what is written.
+#if test
+from "std/str/string" import String
+from "stream" import ByteStream
+
+export class FakeStream {
+    input: String
+    at: usize               // the next byte of `input` to give out
+    step: usize             // most bytes of one read
+    cut: usize              // no read passes this offset of `input`: the input arrives in two parts
+    failWith: isize         // what a read gives after the input: 0 is the end of the stream
+    output: String
+    writeStep: usize        // most bytes of one write
+    writeLimit: usize       // bytes accepted before writes fail with -2
+
+    fn init(self, input: str) {
+        self.input = String(input)
+        self.at = 0
+        self.step = 1048576
+        self.cut = 0
+        self.failWith = 0
+        self.output = String()
+        self.writeStep = 1048576
+        self.writeLimit = 1073741824
+    }
+
+    /// Appends more input, as if the peer had sent it.
+    fn feed(self, more: str) { self.input.append(more) }
+
+    /// What was written since the last call.
+    fn sent(self) -> String {
+        local out = self.output.clone()
+        self.output.clear()
+        return out
+    }
+}
+
+impl ByteStream for FakeStream {
+    fn read(self, into: *String, max: usize) -> isize {
+        local n = self.input.length() - self.at
+        if n == 0 { return self.failWith }
+        if n > max { n = max }
+        if n > self.step { n = self.step }
+        if self.at < self.cut && n > self.cut - self.at { n = self.cut - self.at }
+        into.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        return n as isize
+    }
+
+    fn write(self, data: str) -> isize {
+        if self.output.length() >= self.writeLimit { return -2 }
+        local n = data.len < self.writeStep ? data.len : self.writeStep
+        if n > self.writeLimit - self.output.length() { n = self.writeLimit - self.output.length() }
+        self.output.append(data[0..n])
+        return n as isize
+    }
+}
+#endif

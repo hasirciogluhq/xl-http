@@ -1,0 +1,162 @@
+// Sending one HTTP/1 message to a stream: the head and small pieces of the body are collected and written together, large
+// pieces go out as they are, and the body is held to the size that the head announced.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError
+from "../stream" import Wire
+from "../headers" import Headers
+from "write" import appendHex, writeLastChunk, unwritable
+
+define GATHER = 16384           // bytes collected before they are written
+
+export enum Sending {
+    /// No body may follow the head.
+    Nothing
+    /// Bytes left to the announced length.
+    Length(u64)
+    Chunked
+    /// The end of the stream ends the body.
+    UntilClose
+    /// The body of a response to HEAD: announced, taken and not sent.
+    Discard
+}
+
+export class BodyWriter {
+    pending: String         // not yet written; the head is put here before `begin`
+    mode: Sending
+
+    fn init(self) {
+        self.pending = String()
+        self.mode = Sending.Nothing
+    }
+
+    fn begin(self, mode: Sending) { self.mode = mode }
+
+    /// Whether `finish` needs no more bytes from the caller.
+    fn complete(self) -> bool {
+        switch self.mode {
+            case Sending.Length(left) { return left == 0 }
+            case Sending.Nothing, Sending.Discard { return true }
+            case Sending.Chunked, Sending.UntilClose { return false }
+        }
+    }
+
+    fn write(self, wire: *Wire, data: str) -> Result<bool, HttpError> {
+        if data.len == 0 { return Result.Ok(true) }
+        switch self.mode {
+            case Sending.Nothing { return unwritable("this message has no body") }
+            case Sending.Discard { return Result.Ok(true) }
+            case Sending.Length(left) {
+                if data.len as u64 > left { return unwritable("more bytes than the announced length") }
+                self.mode = Sending.Length(left - data.len as u64)
+                return self.put(wire, data)
+            }
+            case Sending.UntilClose { return self.put(wire, data) }
+            case Sending.Chunked {
+                appendHex(&self.pending, data.len as u64)
+                self.pending.append("\r\n")
+                self.put(wire, data)?
+                self.pending.append("\r\n")
+                return Result.Ok(true)
+            }
+        }
+    }
+
+    fn put(self, wire: *Wire, data: str) -> Result<bool, HttpError> {
+        if self.pending.length() + data.len <= GATHER {
+            self.pending.append(data)
+            return Result.Ok(true)
+        }
+        self.flush(wire)?
+        return wire.send(data)
+    }
+
+    /// Writes what was collected.
+    fn flush(self, wire: *Wire) -> Result<bool, HttpError> {
+        if self.pending.length() == 0 { return Result.Ok(true) }
+        local sent = wire.send(self.pending.asStr())
+        self.pending.clear()
+        return sent
+    }
+
+    /// Ends the message. `trailers` are sent only with a chunked body and are otherwise refused.
+    fn finish(self, wire: *Wire, trailers: *Headers) -> Result<bool, HttpError> {
+        switch self.mode {
+            case Sending.Length(left) { if left > 0 { return unwritable("the body is shorter than the announced length") } }
+            case Sending.Chunked {
+                local before = self.pending.length()
+                local last = writeLastChunk(&self.pending, trailers)
+                if last.isErr() {
+                    self.pending = self.pending.slice(0, before)
+                    return last
+                }
+            }
+            case Sending.Nothing, Sending.UntilClose, Sending.Discard { }
+        }
+        switch self.mode {
+            case Sending.Chunked, Sending.Discard { }
+            case Sending.Nothing, Sending.Length, Sending.UntilClose {
+                if trailers.length() > 0 { return unwritable("only a chunked body has trailers") }
+            }
+        }
+        self.mode = Sending.Nothing
+        return self.flush(wire)
+    }
+}
+
+#if test
+from "../fake" import FakeStream
+from "parse" import refusal
+#endif
+
+@test fn smallPiecesGoOutTogether() {
+    local fake = FakeStream("")
+    local wire = Wire(fake)
+    local writer = BodyWriter()
+    writer.pending.append("HEAD|")
+    writer.begin(Sending.Chunked)
+    writer.write(&wire, "abc").unwrap()
+    writer.write(&wire, "").unwrap()
+    writer.write(&wire, "0123456789abcdef").unwrap()
+    assert!(fake.output.length() == 0)
+    writer.finish(&wire, &Headers()).unwrap()
+    assert!(fake.output.equals("HEAD|3\r\nabc\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"))
+}
+
+@test fn aLargePieceIsNotCopiedIntoTheBuffer() {
+    local fake = FakeStream("")
+    fake.writeStep = 1000
+    local wire = Wire(fake)
+    local writer = BodyWriter()
+    local data = String(40000, b'z')
+    writer.begin(Sending.Chunked)
+    writer.write(&wire, data.asStr()).unwrap()
+    assert!(writer.pending.equals("\r\n"))
+    writer.finish(&wire, &Headers()).unwrap()
+    assert!(fake.output.length() == 40000 + 6 + 2 + 5 && fake.output.startsWith("9c40\r\nzzz"))
+}
+
+@test fn theAnnouncedLengthHolds() {
+    local fake = FakeStream("")
+    local wire = Wire(fake)
+    local writer = BodyWriter()
+    writer.begin(Sending.Length(3))
+    assert!(refusal(writer.write(&wire, "abcd")).equals("cannot send: more bytes than the announced length"))
+    writer.write(&wire, "ab").unwrap()
+    assert!(refusal(writer.finish(&wire, &Headers())).equals("cannot send: the body is shorter than the announced length"))
+    writer.write(&wire, "c").unwrap()
+    assert!(writer.finish(&wire, &Headers()).isOk() && fake.output.equals("abc"))
+}
+
+@test fn onlyAChunkedBodyHasTrailers() {
+    local fake = FakeStream("")
+    local wire = Wire(fake)
+    local writer = BodyWriter()
+    local trailers = Headers()
+    trailers.add("X", "1")
+    writer.begin(Sending.Length(0))
+    assert!(refusal(writer.finish(&wire, &trailers)).equals("cannot send: only a chunked body has trailers"))
+    writer.begin(Sending.Nothing)
+    assert!(refusal(writer.write(&wire, "a")).equals("cannot send: this message has no body"))
+}

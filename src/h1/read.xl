@@ -1,0 +1,441 @@
+// Reading HTTP/1 from a stream: the limits, the head of a message, and its body as the framing says.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError, broken
+from "../stream" import Wire
+from "../headers" import Headers
+from "../message" import Request, Response
+from "parse" import parseRequestLine, parseStatusLine, parseField, parseChunkLine, checkHost
+from "framing" import Framing
+
+define PIECE = 16384            // bytes of a body asked for at once
+define EMPTY_LINES = 4          // skipped before a request line (RFC 9112 section 2.2)
+define FIELD_ROOM = 16          // fields reserved at once
+
+/// What a peer may send. The connections have them as `limits`.
+export struct Limits {
+    maxLine: usize          // a start line, a field line or a chunk line, without CRLF
+    maxHeaders: usize       // fields of a head, and of a trailer section
+    maxHead: usize          // bytes of a head, of a trailer section, and of chunk lines beyond what the chunks need
+    maxBody: u64            // bytes of a body after decoding
+    maxDrain: u64           // bytes of an unread body that are read to keep the connection
+}
+
+export fn limits(maxBody: u64) -> Limits {
+    return Limits { maxLine: 8192, maxHeaders: 100, maxHead: 65536, maxBody: maxBody, maxDrain: 65536 }
+}
+
+/// Receives until a whole line is buffered and gives its length without CRLF; the caller uses it with `peek` and `skip`.
+/// None when the stream ended with nothing buffered. A line ends in CRLF only.
+fn nextLine(wire: *Wire, max: usize) -> Result<Option<usize>, HttpError> {
+    while true {
+        switch wire.find(b'\n') {
+            case Option.Some(at) {
+                if at == 0 || wire.peek(at)[at - 1] != b'\r' { return Result.Err(broken("bare LF")) }
+                if at - 1 > max { return Result.Err(HttpError.HeadTooLarge) }
+                return Result.Ok(Option.Some(at - 1))
+            }
+            case Option.None {
+                if wire.buffered() > max && wire.buffered() - max > 1 { return Result.Err(HttpError.HeadTooLarge) }
+            }
+        }
+        if wire.fill()? == 0 {
+            if wire.buffered() == 0 { return Result.Ok(Option.None) }
+            return Result.Err(HttpError.Closed)
+        }
+    }
+}
+
+/// A line that must come.
+fn wantLine(wire: *Wire, max: usize) -> Result<usize, HttpError> {
+    local got = nextLine(wire, max)?
+    if got.isNone() { return Result.Err(HttpError.Closed) }
+    return Result.Ok(got.unwrap())
+}
+
+/// Field lines up to the empty line, within `maxHeaders` and what is left of `maxHead`.
+fn readFields(wire: *Wire, bounds: *Limits, used: usize, into: *Headers) -> Result<bool, HttpError> {
+    local total = used
+    into.items.reserve(FIELD_ROOM)
+    while true {
+        if total >= bounds.maxHead { return Result.Err(HttpError.HeadTooLarge) }
+        local room = bounds.maxHead - total
+        local n = wantLine(wire, room < bounds.maxLine ? room : bounds.maxLine)?
+        if n + 2 > room { return Result.Err(HttpError.HeadTooLarge) }
+        if n == 0 {
+            wire.skip(2)
+            return Result.Ok(true)
+        }
+        if into.length() == bounds.maxHeaders { return Result.Err(HttpError.HeadTooLarge) }
+        parseField(wire.peek(n), into)?
+        wire.skip(n + 2)
+        total += n + 2
+    }
+}
+
+/// The next request head, checked for its `Host`; None when the stream ended between two messages.
+export fn readRequestHead(wire: *Wire, bounds: *Limits) -> Result<Option<Request>, HttpError> {
+    local empty = 0
+    local n: usize = 0
+    while true {
+        local got = nextLine(wire, bounds.maxLine)
+        if got.isErr() {
+            local e = got.unwrapErr()
+            switch e {
+                case HttpError.HeadTooLarge { return Result.Err(HttpError.TargetTooLong) }
+                default { return Result.Err(e) }
+            }
+        }
+        local line = got.unwrap()
+        if line.isNone() { return Result.Ok(Option.None) }
+        n = line.unwrap()
+        if n > 0 { break }
+        wire.skip(2)
+        empty++
+        if empty > EMPTY_LINES { return Result.Err(broken("empty lines before the request line")) }
+    }
+    local request = parseRequestLine(wire.peek(n))?
+    wire.skip(n + 2)
+    readFields(wire, bounds, n + 2, &request.headers)?
+    checkHost(&request)?
+    return Result.Ok(Option.Some(request))
+}
+
+/// The next response head, interim or final.
+export fn readResponseHead(wire: *Wire, bounds: *Limits) -> Result<Response, HttpError> {
+    local n = wantLine(wire, bounds.maxLine)?
+    local response = parseStatusLine(wire.peek(n))?
+    wire.skip(n + 2)
+    readFields(wire, bounds, n + 2, &response.headers)?
+    return Result.Ok(response)
+}
+
+/// Where the reading of a body stands.
+enum Reading {
+    Done
+    Length(u64)         // bytes left
+    ChunkLine
+    ChunkData(u64)      // bytes left of the chunk
+    ChunkEnd            // the CRLF after the data
+    UntilClose
+    Failed
+}
+
+/// The body of one message, decoded as it arrives.
+export class BodyReader {
+    state: Reading
+    total: u64              // decoded bytes so far
+    excess: usize           // bytes of chunk lines beyond what their chunks justify
+    trailers: Headers
+
+    fn init(self) {
+        self.state = Reading.Done
+        self.total = 0
+        self.excess = 0
+        self.trailers = Headers()
+    }
+
+    fn start(self, framing: Framing, bounds: *Limits) -> Result<bool, HttpError> {
+        self.total = 0
+        self.excess = 0
+        self.trailers.items.clear()
+        switch framing {
+            case Framing.Empty { self.state = Reading.Done }
+            case Framing.Length(n) {
+                if n > bounds.maxBody {
+                    self.state = Reading.Failed
+                    return Result.Err(HttpError.BodyTooLarge)
+                }
+                self.state = Reading.Length(n)
+            }
+            case Framing.Chunked { self.state = Reading.ChunkLine }
+            case Framing.UntilClose { self.state = Reading.UntilClose }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Whether the whole body was read.
+    fn done(self) -> bool {
+        switch self.state {
+            case Reading.Done { return true }
+            case Reading.Length, Reading.ChunkLine, Reading.ChunkData, Reading.ChunkEnd, Reading.UntilClose, Reading.Failed {
+                return false
+            }
+        }
+    }
+
+    fn failed(self) -> bool {
+        switch self.state {
+            case Reading.Failed { return true }
+            case Reading.Done, Reading.Length, Reading.ChunkLine, Reading.ChunkData, Reading.ChunkEnd, Reading.UntilClose {
+                return false
+            }
+        }
+    }
+
+    /// The bytes left when the framing gives their number.
+    fn remaining(self) -> Option<u64> {
+        switch self.state {
+            case Reading.Done { return Option.Some(0) }
+            case Reading.Length(n) { return Option.Some(n) }
+            case Reading.ChunkLine, Reading.ChunkData, Reading.ChunkEnd, Reading.UntilClose, Reading.Failed { return Option.None }
+        }
+    }
+
+    /// Appends at least one and at most `max` bytes of the body to `out`: the count, 0 at its end. After a failure the body
+    /// cannot be read further.
+    fn read(self, wire: *Wire, bounds: *Limits, out: *String, max: usize) -> Result<usize, HttpError> {
+        local got = self.step(wire, bounds, out, max)
+        if got.isErr() { self.state = Reading.Failed }
+        return got
+    }
+
+    fn step(self, wire: *Wire, bounds: *Limits, out: *String, max: usize) -> Result<usize, HttpError> {
+        while true {
+            switch self.state {
+                case Reading.Done { return Result.Ok(0) }
+                case Reading.Failed { return Result.Err(HttpError.Unusable) }
+                case Reading.Length(left) {
+                    local n = self.part(wire, out, max, left)?
+                    self.state = n as u64 == left ? Reading.Done : Reading.Length(left - n as u64)
+                    return Result.Ok(n)
+                }
+                case Reading.ChunkData(left) {
+                    local n = self.part(wire, out, max, left)?
+                    self.state = n as u64 == left ? Reading.ChunkEnd : Reading.ChunkData(left - n as u64)
+                    return Result.Ok(n)
+                }
+                case Reading.ChunkEnd {
+                    local n = wantLine(wire, 0)
+                    if n.isErr() {
+                        local e = n.unwrapErr()
+                        switch e {
+                            case HttpError.HeadTooLarge { return Result.Err(broken("chunk longer than its size")) }
+                            default { return Result.Err(e) }
+                        }
+                    }
+                    wire.skip(2)
+                    self.state = Reading.ChunkLine
+                }
+                case Reading.ChunkLine { self.startChunk(wire, bounds)? }
+                case Reading.UntilClose {
+                    local n = wire.readInto(out, max)?
+                    if n == 0 {
+                        self.state = Reading.Done
+                        return Result.Ok(0)
+                    }
+                    if n as u64 > bounds.maxBody - self.total { return Result.Err(HttpError.BodyTooLarge) }
+                    self.total += n as u64
+                    return Result.Ok(n)
+                }
+            }
+        }
+    }
+
+    /// Some of the `left` bytes of a length or of a chunk.
+    fn part(self, wire: *Wire, out: *String, max: usize, left: u64) -> Result<usize, HttpError> {
+        local want = left < max as u64 ? left as usize : max
+        if want == 0 { return Result.Ok(0) }
+        local n = wire.readInto(out, want)?
+        if n == 0 { return Result.Err(HttpError.Closed) }
+        self.total += n as u64
+        return Result.Ok(n)
+    }
+
+    /// The line before a chunk, and after the last one the trailer section.
+    fn startChunk(self, wire: *Wire, bounds: *Limits) -> Result<bool, HttpError> {
+        local n = wantLine(wire, bounds.maxLine)?
+        local chunk = parseChunkLine(wire.peek(n))?
+        wire.skip(n + 2)
+        if chunk.size > bounds.maxBody - self.total { return Result.Err(HttpError.BodyTooLarge) }
+        // Long extensions on small chunks would be read without end: the lines may cost 16 bytes and twice the data.
+        local spent = self.excess + n + 2
+        local earned = chunk.size < 32768 ? 16 + 2 * chunk.size as usize : 65552
+        self.excess = spent > earned ? spent - earned : 0
+        if self.excess > bounds.maxHead { return Result.Err(HttpError.HeadTooLarge) }
+        if chunk.size > 0 {
+            self.state = Reading.ChunkData(chunk.size)
+            return Result.Ok(true)
+        }
+        readFields(wire, bounds, 0, &self.trailers)?
+        self.state = Reading.Done
+        return Result.Ok(true)
+    }
+
+    /// Appends the rest of the body, at most `max` bytes of it.
+    fn readAll(self, wire: *Wire, bounds: *Limits, out: *String, max: usize) -> Result<bool, HttpError> {
+        local start = out.length()
+        switch self.remaining() {
+            case Option.Some(n) {
+                if n > max as u64 {
+                    self.state = Reading.Failed
+                    return Result.Err(HttpError.BodyTooLarge)
+                }
+                out.reserve(start + n as usize)
+            }
+            case Option.None { }
+        }
+        while true {
+            local room = max - (out.length() - start)
+            local n = self.read(wire, bounds, out, room < PIECE ? room + 1 : PIECE)?
+            if n == 0 { return Result.Ok(true) }
+            if out.length() - start > max {
+                self.state = Reading.Failed
+                return Result.Err(HttpError.BodyTooLarge)
+            }
+        }
+    }
+
+    /// Reads and drops the rest of the body if that takes at most `most` bytes; false when the connection is not clean.
+    fn drain(self, wire: *Wire, bounds: *Limits, most: u64) -> bool {
+        switch self.remaining() {
+            case Option.Some(n) { if n > most { return false } }
+            case Option.None { }
+        }
+        local dropped: u64 = 0
+        local scratch = String()
+        while !self.done() {
+            scratch.clear()
+            local got = self.read(wire, bounds, &scratch, PIECE)
+            if got.isErr() { return false }
+            dropped += got.unwrap() as u64
+            if dropped > most { return false }
+        }
+        return true
+    }
+}
+
+#if test
+from "../fake" import FakeStream
+from "parse" import refusal
+
+/// The decoded body of `input` under `framing`, or the text of the refusal. `step` bytes arrive at a time.
+fn bodyOf(input: str, framing: Framing, step: usize, bounds: Limits) -> String {
+    local fake = FakeStream(input)
+    fake.step = step
+    local wire = Wire(fake)
+    local reader = BodyReader()
+    local started = reader.start(framing, &bounds)
+    if started.isErr() { return refusal(started) }
+    local out = String()
+    local all = reader.readAll(&wire, &bounds, &out, 1000000)
+    if all.isErr() { return refusal(all) }
+    return out
+}
+
+fn chunked(input: str) -> String { return bodyOf(input, Framing.Chunked, 1048576, limits(1000000)) }
+#endif
+
+@test fn aChunkedBodyArrivesInAnyPieces() {
+    local input = "4\r\nWiki\r\n5;x=1\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-T: 1\r\n\r\n"
+    for step in 1..input.len {
+        assert!(bodyOf(input, Framing.Chunked, step, limits(100)).equals("Wikipedia in\r\n\r\nchunks."))
+    }
+}
+
+@test fn trailersAreKeptApart() {
+    local bounds = limits(100)
+    local fake = FakeStream("1\r\na\r\n0\r\nX-T: 1\r\n\r\nNEXT")
+    local wire = Wire(fake)
+    local reader = BodyReader()
+    reader.start(Framing.Chunked, &bounds).unwrap()
+    local out = String()
+    reader.readAll(&wire, &bounds, &out, 100).unwrap()
+    assert!(reader.trailers.get("x-t").unwrap().equals("1") && reader.done())
+    assert!(wire.take(wire.buffered()).equals("NEXT"))
+}
+
+@test fn aBodyThatEndsEarlyIsAnError() {
+    local input = "4\r\nWiki\r\n0\r\n\r\n"
+    for cut in 0..input.len {
+        assert!(chunked(input[0..cut]).equals("the stream ended early"))
+    }
+    assert!(bodyOf("abc", Framing.Length(4), 1, limits(100)).equals("the stream ended early"))
+}
+
+@test fn brokenChunkingIsRefused() {
+    assert!(chunked("4\nWiki\r\n0\r\n\r\n").equals("malformed message: bare LF"))
+    assert!(chunked("4\r\nWiki\n0\r\n\r\n").equals("malformed message: bare LF"))
+    assert!(chunked("3\r\nWiki\r\n0\r\n\r\n").equals("malformed message: chunk longer than its size"))
+    assert!(chunked("1;a\nX\r\n0\r\n\r\n").equals("malformed message: bare LF"))
+    assert!(chunked("10000000000000000\r\n").equals("malformed message: chunk size overflow"))
+    assert!(chunked("0\r\nX : 1\r\n\r\n").equals("malformed message: invalid field name"))
+}
+
+@test fn aBodyStaysWithinItsLimit() {
+    local large = "the body is too large"
+    assert!(bodyOf("5\r\nhello\r\n0\r\n\r\n", Framing.Chunked, 64, limits(4)).equals(large))
+    assert!(bodyOf("2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n", Framing.Chunked, 64, limits(4)).equals(large))
+    assert!(bodyOf("ffffffffffffffff\r\n", Framing.Chunked, 64, limits(4)).equals(large))
+    assert!(bodyOf("hello", Framing.Length(5), 64, limits(4)).equals(large))
+    assert!(bodyOf("hello", Framing.UntilClose, 2, limits(4)).equals(large))
+    assert!(bodyOf("hell", Framing.UntilClose, 2, limits(4)).equals("hell"))
+}
+
+@test fn readAllStopsAtItsMaximum() {
+    local bounds = limits(100)
+    local fake = FakeStream("3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n")
+    local wire = Wire(fake)
+    local reader = BodyReader()
+    reader.start(Framing.Chunked, &bounds).unwrap()
+    local out = String()
+    assert!(refusal(reader.readAll(&wire, &bounds, &out, 5)).equals("the body is too large"))
+    assert!(reader.failed() && !reader.drain(&wire, &bounds, 100))
+}
+
+@test fn longExtensionsOnSmallChunksEnd() {
+    local input = String()
+    local padding = String(4000, b'x')
+    for i in 0..40 {
+        input.append("1;")
+        input.append(&padding)
+        input.append("\r\na\r\n")
+    }
+    input.append("0\r\n\r\n")
+    assert!(chunked(input.asStr()).equals("the head of the message is too large"))
+}
+
+@test fn eachLimitOfAHeadHolds() {
+    local input = "GET /abcdefgh HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\n\r\n"
+    local bounds = limits(0)
+    bounds.maxLine = 21
+    local first = FakeStream(input)
+    local a = Wire(first)
+    assert!(refusal(readRequestHead(&a, &bounds)).equals("the request line is too long"))
+    bounds.maxLine = 100
+    bounds.maxHeaders = 2
+    local second = FakeStream(input)
+    local b = Wire(second)
+    assert!(refusal(readRequestHead(&b, &bounds)).equals("the head of the message is too large"))
+    bounds.maxHeaders = 3
+    bounds.maxHead = input.len - 1
+    local third = FakeStream(input)
+    local c = Wire(third)
+    assert!(refusal(readRequestHead(&c, &bounds)).equals("the head of the message is too large"))
+    bounds.maxHead = input.len
+    local fourth = FakeStream(input)
+    local d = Wire(fourth)
+    assert!(readRequestHead(&d, &bounds).unwrap().isSome())
+}
+
+@test fn aLineWithoutEndDoesNotFillTheMemory() {
+    local input = String(100000, b'a')
+    local fake = FakeStream(input.asStr())
+    fake.step = 1000
+    local wire = Wire(fake)
+    local bounds = limits(0)
+    assert!(refusal(readRequestHead(&wire, &bounds)).equals("the request line is too long"))
+    assert!(wire.buffered() < 10000)
+}
+
+@test fn emptyLinesBeforeARequestAreFew() {
+    local bounds = limits(0)
+    local some = FakeStream("\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n")
+    local a = Wire(some)
+    assert!(readRequestHead(&a, &bounds).unwrap().isSome())
+    local many = FakeStream("\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n")
+    local b = Wire(many)
+    assert!(readRequestHead(&b, &bounds).isErr())
+}

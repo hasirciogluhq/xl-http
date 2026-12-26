@@ -1,0 +1,265 @@
+// HTTP/1 values to bytes (RFC 9112), pure: each function appends to a buffer. Everything from outside is checked before it is
+// appended, so that no value can start a line or a message of its own (response splitting and request injection). After a
+// refusal the buffer holds a part of a head and must be cleared.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError, refused
+from "../text" import isToken, isFieldText, isTarget
+from "../method" import Method, methodText
+from "../headers" import Headers
+from "../message" import Request, Response, Version, BodySize
+from "../status" import reasonPhrase
+from "parse" import isAuthority
+
+export fn unwritable(why: str) -> Result<bool, HttpError> { return Result.Err(refused(why)) }
+
+export fn appendDecimal(out: *String, value: u64) {
+    local digits: [u8; 20] = [0; 20]
+    local at: usize = 20
+    local rest = value
+    while true {
+        at--
+        digits[at] = b'0' + (rest % 10) as u8
+        rest /= 10
+        if rest == 0 { break }
+    }
+    for i in at..20 as usize { out.push(digits[i]) }
+}
+
+export fn appendHex(out: *String, value: u64) {
+    local shift: u64 = 60
+    while shift > 0 && value >> shift == 0 { shift -= 4 }
+    while true {
+        out.push("0123456789abcdef"[((value >> shift) & 15) as usize])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+@test fn numbersAreWrittenInFull() {
+    local out = String()
+    appendDecimal(&out, 0)
+    out.push(b' ')
+    appendDecimal(&out, 18446744073709551615)
+    out.push(b' ')
+    appendHex(&out, 0)
+    out.push(b' ')
+    appendHex(&out, 431)
+    out.push(b' ')
+    appendHex(&out, 18446744073709551615)
+    assert!(out.equals("0 18446744073709551615 0 1af ffffffffffffffff"))
+}
+
+fn line(out: *String, name: str, value: str) {
+    out.append(name)
+    out.append(": ")
+    out.append(value)
+    out.append("\r\n")
+}
+
+/// The fields of a head. The framing fields are the connection's own and are refused here.
+fn writeFields(out: *String, headers: *Headers) -> Result<bool, HttpError> {
+    for field in headers.items {
+        local name = field.name.asStr()
+        if !isToken(name) { return unwritable("invalid field name") }
+        if !isFieldText(field.value.asStr()) { return unwritable("control byte in a field value") }
+        if field.name.equalsIgnoreCase("Content-Length") || field.name.equalsIgnoreCase("Transfer-Encoding") {
+            return unwritable("the connection writes the framing fields")
+        }
+        line(out, name, field.value.asStr())
+    }
+    return Result.Ok(true)
+}
+
+fn writeFraming(out: *String, size: BodySize) {
+    switch size {
+        case BodySize.Empty { }
+        case BodySize.Length(n) {
+            out.append("Content-Length: ")
+            appendDecimal(out, n)
+            out.append("\r\n")
+        }
+        case BodySize.Unknown { out.append("Transfer-Encoding: chunked\r\n") }
+    }
+}
+
+/// The request line and the fields up to the empty line. `Host` comes from the headers, or from `request.authority`.
+export fn writeRequestHead(out: *String, request: *Request, size: BodySize) -> Result<bool, HttpError> {
+    local method = methodText(&request.method)
+    if !isToken(method) { return unwritable("invalid method") }
+    if !isTarget(request.target.asStr()) { return unwritable("invalid request target") }
+    local old = request.version == Version.Http10
+    local unknown = false
+    switch size {
+        case BodySize.Unknown { unknown = true }
+        case BodySize.Empty, BodySize.Length { }
+    }
+    if old && unknown { return unwritable("HTTP/1.0 needs the length of a request body") }
+    out.append(method)
+    out.push(b' ')
+    out.append(&request.target)
+    out.append(old ? " HTTP/1.0\r\n" : " HTTP/1.1\r\n")
+
+    local hosts = request.headers.count("Host")
+    if hosts > 1 { return unwritable("more than one Host") }
+    if hosts == 1 {
+        if !isAuthority(request.headers.get("Host").unwrap().asStr()) { return unwritable("invalid Host") }
+    } else if request.authority.length() > 0 {
+        if !isAuthority(request.authority.asStr()) { return unwritable("invalid authority") }
+        line(out, "Host", request.authority.asStr())
+    } else if !old {
+        return unwritable("no Host")
+    }
+    writeFields(out, &request.headers)?
+
+    switch size {
+        case BodySize.Empty {
+            // A method that takes content says that there is none (RFC 9110 section 8.6).
+            if method == "POST" || method == "PUT" || method == "PATCH" { writeFraming(out, BodySize.Length(0)) }
+        }
+        case BodySize.Length, BodySize.Unknown { writeFraming(out, size) }
+    }
+    out.append("\r\n")
+    return Result.Ok(true)
+}
+
+/// The status line and the fields up to the empty line. `size` says which framing field to write, none for `Empty`;
+/// `connection` and `date` are added when they are not empty.
+export fn writeResponseHead(out: *String, response: *Response, size: BodySize, connection: str, date: str)
+    -> Result<bool, HttpError> {
+    local status = response.status
+    if status < 100 || status > 999 { return unwritable("invalid status") }
+    if !isFieldText(response.reason.asStr()) { return unwritable("control byte in the reason phrase") }
+    out.append("HTTP/1.1 ")
+    appendDecimal(out, status as u64)
+    out.push(b' ')
+    out.append(response.reason.length() > 0 ? response.reason.asStr() : reasonPhrase(status))
+    out.append("\r\n")
+    if date.len > 0 { line(out, "Date", date) }
+    writeFields(out, &response.headers)?
+    if connection.len > 0 { line(out, "Connection", connection) }
+    writeFraming(out, size)
+    out.append("\r\n")
+    return Result.Ok(true)
+}
+
+/// A field that a trailer section must not hold: it would change framing, routing or the meaning of what was sent (RFC 9110
+/// section 6.5.1).
+fn isForbiddenTrailer(name: *String) -> bool {
+    for bad in ["content-length", "transfer-encoding", "host", "trailer", "content-encoding", "content-type", "content-range",
+        "authorization", "set-cookie", "cache-control", "expect", "max-forwards", "te", "connection", "upgrade"] {
+        if name.equalsIgnoreCase(*bad) { return true }
+    }
+    return false
+}
+
+/// The last chunk, the trailer fields and the empty line.
+export fn writeLastChunk(out: *String, trailers: *Headers) -> Result<bool, HttpError> {
+    for field in trailers.items {
+        if isForbiddenTrailer(&field.name) { return unwritable("this field must not be a trailer") }
+    }
+    out.append("0\r\n")
+    writeFields(out, trailers)?
+    out.append("\r\n")
+    return Result.Ok(true)
+}
+
+#if test
+from "std/collections/option" import Option
+from "parse" import refusal
+from "../url" import Url
+
+fn requestText(request: *Request, size: BodySize) -> String {
+    local out = String()
+    local written = writeRequestHead(&out, request, size)
+    if written.isErr() { return refusal(written) }
+    return out
+}
+#endif
+
+@test fn aRequestHeadHasItsHostFirstAndItsFraming() {
+    local url = Url.parse("http://example.com:8080/a?b=c").unwrap()
+    local request = Request.forUrl(Method.Put, &url)
+    request.headers.add("X-One", "1")
+    local expected = "PUT /a?b=c HTTP/1.1\r\nHost: example.com:8080\r\nX-One: 1\r\nContent-Length: 5\r\n\r\n"
+    assert!(requestText(&request, BodySize.Length(5)).equals(expected))
+    assert!(requestText(&request, BodySize.Unknown).find("Transfer-Encoding: chunked\r\n\r\n") > 0)
+    assert!(requestText(&request, BodySize.Empty).find("Content-Length: 0\r\n") > 0)
+}
+
+@test fn aRequestThatWouldInjectIsRefused() {
+    local bad = "cannot send: control byte in a field value"
+    for value in ["1\r\nEvil: 2", "1\nEvil: 2", "1\r", "1\0"] {
+        local request = Request(Method.Get, "/")
+        request.authority.append("h")
+        request.headers.add("X", *value)
+        assert!(requestText(&request, BodySize.Empty).equals(bad))
+    }
+    for name in ["X: y\r\nZ", "X Y", ""] {
+        local request = Request(Method.Get, "/")
+        request.authority.append("h")
+        request.headers.add(*name, "1")
+        assert!(requestText(&request, BodySize.Empty).equals("cannot send: invalid field name"))
+    }
+    for target in ["/a b", "/a\r\nb", ""] {
+        local request = Request(Method.Get, String(*target).asStr())
+        request.authority.append("h")
+        assert!(requestText(&request, BodySize.Empty).equals("cannot send: invalid request target"))
+    }
+    local method = Request(Method.Other(String("GET / HTTP/1.1\r\n")), "/")
+    assert!(requestText(&method, BodySize.Empty).equals("cannot send: invalid method"))
+    local authority = Request(Method.Get, "/")
+    authority.authority.append("h\r\nEvil: 1")
+    assert!(requestText(&authority, BodySize.Empty).equals("cannot send: invalid authority"))
+}
+
+@test fn theCallerWritesNoFramingFieldAndOneHost() {
+    local own = "cannot send: the connection writes the framing fields"
+    for name in ["Content-Length", "transfer-encoding"] {
+        local request = Request(Method.Post, "/")
+        request.authority.append("h")
+        request.headers.add(*name, "1")
+        assert!(requestText(&request, BodySize.Empty).equals(own))
+    }
+    local request = Request(Method.Get, "/")
+    assert!(requestText(&request, BodySize.Empty).equals("cannot send: no Host"))
+    request.headers.add("Host", "a")
+    request.headers.add("Host", "b")
+    assert!(requestText(&request, BodySize.Empty).equals("cannot send: more than one Host"))
+    request.version = Version.Http10
+    request.headers.remove("Host")
+    assert!(requestText(&request, BodySize.Empty).equals("GET / HTTP/1.0\r\n\r\n"))
+    assert!(requestText(&request, BodySize.Unknown).equals("cannot send: HTTP/1.0 needs the length of a request body"))
+}
+
+@test fn aResponseHeadGetsItsReasonDateAndConnection() {
+    local response = Response(404)
+    response.headers.add("X", "y")
+    local out = String()
+    assert!(writeResponseHead(&out, &response, BodySize.Length(0), "close", "D").isOk())
+    assert!(out.equals("HTTP/1.1 404 Not Found\r\nDate: D\r\nX: y\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))
+}
+
+@test fn aResponseThatWouldSplitIsRefused() {
+    local out = String()
+    local response = Response(200)
+    response.reason.append("OK\r\nSet-Cookie: a=b")
+    assert!(writeResponseHead(&out, &response, BodySize.Empty, "", "").isErr())
+    local field = Response(302)
+    field.headers.add("Location", "/a\r\n\r\n<html>")
+    assert!(writeResponseHead(&out, &field, BodySize.Empty, "", "").isErr())
+    assert!(writeResponseHead(&out, &Response(99), BodySize.Empty, "", "").isErr())
+}
+
+@test fn aTrailerCannotChangeTheMessage() {
+    local out = String()
+    local trailers = Headers()
+    trailers.add("Digest", "x")
+    assert!(writeLastChunk(&out, &trailers).isOk() && out.equals("0\r\nDigest: x\r\n\r\n"))
+    for name in ["Content-Length", "Host", "Transfer-Encoding", "Authorization"] {
+        local bad = Headers()
+        bad.add(*name, "1")
+        assert!(writeLastChunk(&out, &bad).isErr())
+    }
+}

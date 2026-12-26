@@ -1,0 +1,91 @@
+// The request method (RFC 9110 section 9).
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+from "text" import isToken
+
+/// The registered methods, and any other token in `Other`. The rules of the protocol go by `name()`, so `Other("HEAD")` is HEAD.
+export enum Method {
+    Get
+    Head
+    Post
+    Put
+    Delete
+    Connect
+    Options
+    Trace
+    Patch
+    Other(String)
+}
+
+/// The method as it is sent, without a copy, for the writers and parsers. A view that lives as long as the method.
+export fn methodText(method: *Method) -> str {
+    switch *method {
+        case Method.Get { return "GET" }
+        case Method.Head { return "HEAD" }
+        case Method.Post { return "POST" }
+        case Method.Put { return "PUT" }
+        case Method.Delete { return "DELETE" }
+        case Method.Connect { return "CONNECT" }
+        case Method.Options { return "OPTIONS" }
+        case Method.Trace { return "TRACE" }
+        case Method.Patch { return "PATCH" }
+        case Method.Other(name) { return name.asStr() }
+    }
+}
+
+impl Method {
+    /// The method as it is sent.
+    fn name(self: *Method) -> String { return String(methodText(self)) }
+
+    /// Asks for nothing to change (RFC 9110 section 9.2.1).
+    fn isSafe(self: *Method) -> bool {
+        switch methodText(self) {
+            case "GET", "HEAD", "OPTIONS", "TRACE" { return true }
+            default { return false }
+        }
+    }
+
+    /// Sending it twice has the effect of sending it once (RFC 9110 section 9.2.2), so a lost request may be sent again.
+    fn isIdempotent(self: *Method) -> bool {
+        return self.isSafe() || methodText(self) == "PUT" || methodText(self) == "DELETE"
+    }
+
+    /// None when `text` is not a token. Method names are case-sensitive.
+    static fn parse(text: *String) -> Option<Method> { return Method.parse(text.asStr()) }
+
+    /// The same for a literal.
+    static fn parse(text: str) -> Option<Method> {
+        if !isToken(text) { return Option.None }
+        switch text {
+            case "GET" { return Option.Some(Method.Get) }
+            case "HEAD" { return Option.Some(Method.Head) }
+            case "POST" { return Option.Some(Method.Post) }
+            case "PUT" { return Option.Some(Method.Put) }
+            case "DELETE" { return Option.Some(Method.Delete) }
+            case "CONNECT" { return Option.Some(Method.Connect) }
+            case "OPTIONS" { return Option.Some(Method.Options) }
+            case "TRACE" { return Option.Some(Method.Trace) }
+            case "PATCH" { return Option.Some(Method.Patch) }
+            default { return Option.Some(Method.Other(String(text))) }
+        }
+    }
+}
+
+@test fn onlyReadingMethodsAreSafeAndRepeatable() {
+    local get = Method.Get
+    local put = Method.Put
+    local post = Method.Post
+    assert!(get.isSafe() && get.isIdempotent())
+    assert!(!put.isSafe() && put.isIdempotent())
+    assert!(!post.isSafe() && !post.isIdempotent())
+}
+
+@test fn aMethodKeepsItsName() {
+    for name in ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "PURGE", "get"] {
+        local method = Method.parse(*name).unwrap()
+        assert!(method.name().equals(*name))
+    }
+    assert!(Method.parse("").isNone())
+    assert!(Method.parse("G T").isNone())
+}

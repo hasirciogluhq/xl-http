@@ -1,0 +1,156 @@
+// `http://` and `https://` URLs (RFC 3986, RFC 9110 section 4.2), reduced to what a request needs.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/net/addr" import parseIp
+from "std/testing/assert" import assert
+from "error" import HttpError
+from "text" import parseDecimal
+
+/// The scheme, the host (in lower case, an IPv6 address without its brackets), the port and the request target (path and query,
+/// starting with `/`). User info and the fragment are dropped.
+export class Url {
+    https: bool
+    host: String
+    port: u16
+    target: String
+
+    fn init(self) {
+        self.https = false
+        self.host = String()
+        self.port = 80
+        self.target = String("/")
+    }
+
+    /// `host`, in brackets for IPv6, and `:port` when it is not the one of the scheme: the value of the `Host` field.
+    fn authority(self) -> String {
+        local out = self.host.contains(":") ? format("[{}]", &self.host) : self.host.clone()
+        local usual: u16 = self.https ? 443 : 80
+        if self.port != usual { out.append(format(":{}", self.port as u64)) }
+        return out
+    }
+
+    /// `scheme://authority`.
+    fn origin(self) -> String {
+        local authority = self.authority()
+        return format("{}://{}", self.https ? "https" : "http", &authority)
+    }
+
+    fn toString(self) -> String {
+        local out = self.origin()
+        out.append(&self.target)
+        return out
+    }
+
+    /// The target without its query.
+    fn path(self) -> String {
+        local at = self.target.find("?")
+        return at < 0 ? self.target.clone() : self.target.slice(0, at as usize)
+    }
+
+    /// What follows the first `?` of the target; None without one.
+    fn query(self) -> Option<String> {
+        local at = self.target.find("?")
+        if at < 0 { return Option.None }
+        local start = at as usize + 1
+        return Option.Some(self.target.slice(start, self.target.length() - start))
+    }
+
+    /// `http[s]://[user@]host[:port][/path][?query][#fragment]`. The scheme is case-insensitive; the host is a name, an IPv4
+    /// address or an IPv6 address in brackets without a zone. Bytes that are not visible ASCII are refused.
+    static fn parse(text: *String) -> Result<Url, HttpError> { return Url.parse(text.asStr()) }
+
+    /// The same for a literal.
+    static fn parse(text: str) -> Result<Url, HttpError> {
+        local url = Url()
+        local all = String(text)
+        local lower = all.toLowerAscii()
+        local at: usize = 0
+        if lower.startsWith("https://") {
+            url.https = true
+            url.port = 443
+            at = 8
+        } else if lower.startsWith("http://") {
+            at = 7
+        } else {
+            return Result.Err(HttpError.Url)
+        }
+        // The authority runs to the first `/`, `?` or `#`; user info ends at its last `@` (section 3.2.1).
+        local end = at
+        while end < text.len && text[end] != b'/' && text[end] != b'?' && text[end] != b'#' { end++ }
+        for i in at..end {
+            if text[i] == b'@' { at = i + 1 }
+        }
+        local colon = at
+        if at < end && text[at] == b'[' {
+            while colon < end && text[colon] != b']' { colon++ }
+            if colon == end { return Result.Err(HttpError.Url) }
+            switch parseIp(&all.slice(at + 1, colon - at - 1)) {
+                case Option.Some(ip) {
+                    if !ip.v6 || ip.zone != 0 { return Result.Err(HttpError.Url) }
+                    url.host = ip.toString()
+                }
+                case Option.None { return Result.Err(HttpError.Url) }
+            }
+            colon++
+            if colon < end && text[colon] != b':' { return Result.Err(HttpError.Url) }
+        } else {
+            while colon < end && text[colon] != b':' { colon++ }
+            if colon == at { return Result.Err(HttpError.Url) }
+            for i in at..colon {
+                local b = text[i]
+                if b <= 32 || b >= 127 || b == b'[' || b == b']' || b == b'\\' { return Result.Err(HttpError.Url) }
+            }
+            url.host = lower.slice(at, colon - at)
+        }
+        if colon + 1 < end {                      // "host:" means the usual port (section 3.2.3)
+            local port = parseDecimal(text[colon + 1..end]).unwrapOr(0)
+            if port == 0 || port > 65535 { return Result.Err(HttpError.Url) }
+            url.port = port as u16
+        }
+        local stop = end
+        while stop < text.len && text[stop] != b'#' {
+            if text[stop] <= 32 || text[stop] >= 127 { return Result.Err(HttpError.Url) }
+            stop++
+        }
+        url.target = String(text[end..stop])
+        if !url.target.startsWith("/") { url.target = format("/{}", &url.target) }
+        return Result.Ok(url)
+    }
+}
+
+#if test
+fn parsed(text: str) -> Url { return Url.parse(text).unwrap() }
+#endif
+
+@test fn aUrlSplitsIntoItsParts() {
+    local url = parsed("HTTPS://user:pw@Example.COM:8443/a/b?c=d#e")
+    assert!(url.https && url.port == 8443)
+    assert!(url.host.equals("example.com") && url.target.equals("/a/b?c=d"))
+    assert!(url.path().equals("/a/b") && url.query().unwrap().equals("c=d"))
+    assert!(url.toString().equals("https://example.com:8443/a/b?c=d"))
+}
+
+@test fn theUsualPortIsNotWritten() {
+    assert!(parsed("http://example.com").toString().equals("http://example.com/"))
+    assert!(parsed("http://example.com:/x").port == 80)
+    assert!(parsed("https://example.com:443").authority().equals("example.com"))
+    assert!(parsed("http://example.com?q").target.equals("/?q"))
+    assert!(parsed("http://example.com").query().isNone())
+}
+
+@test fn anIpv6HostKeepsItsBracketsInTheAuthority() {
+    local url = parsed("http://[0:0:0:0:0:0:0:1]:8080/")
+    assert!(url.host.equals("::1"))
+    assert!(url.authority().equals("[::1]:8080"))
+}
+
+@test fn whatIsNoHttpUrlIsRefused() {
+    for bad in [
+        "", "example.com", "ftp://x/", "http://", "http:///x", "http://a b/", "http://x:0/", "http://x:65536/", "http://x:1a/",
+        "http://[::1", "http://[1.2.3.4]/", "http://[::1]x/", "http://x/a b", "http://x/a\r\nb", "http://x\\y/",
+    ] {
+        assert!(Url.parse(*bad).isErr())
+    }
+}

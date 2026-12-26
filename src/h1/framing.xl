@@ -1,0 +1,211 @@
+// Where an HTTP/1 message ends (RFC 9112 section 6), pure. A head that two readers could frame differently is refused: that
+// difference is request smuggling (section 11.2).
+from "std/str/compare" import equalIgnoreCase
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError, broken
+from "../text" import parseDecimal, trimOws
+from "../headers" import Headers
+from "../method" import Method, methodText
+from "../message" import Request, Response, Version
+
+export enum Framing {
+    Empty
+    Length(u64)
+    Chunked
+    /// Only a response: it ends when the stream does.
+    UntilClose
+}
+
+/// The one `Content-Length`. Several fields or list members must all be the same digits.
+fn contentLength(headers: *Headers) -> Result<Option<u64>, HttpError> {
+    local found: u64 = 0
+    local any = false
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase("Content-Length") { continue }
+        local value = field.value.asStr()
+        local start: usize = 0
+        for i in 0..=value.len {
+            if i < value.len && value[i] != b',' { continue }
+            local n = parseDecimal(trimOws(value[start..i]))
+            if n.isNone() { return Result.Err(broken("invalid Content-Length")) }
+            local length = n.unwrap()
+            if any && length != found { return Result.Err(broken("different Content-Length values")) }
+            found = length
+            any = true
+            start = i + 1
+        }
+    }
+    return Result.Ok(any ? Option.Some(found) : Option.None)
+}
+
+/// The transfer codings of all `Transfer-Encoding` fields must be `chunked` alone (section 6.1).
+fn checkChunked(headers: *Headers) -> Result<bool, HttpError> {
+    local members: usize = 0
+    local chunked: usize = 0
+    local lastIsChunked = false
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase("Transfer-Encoding") { continue }
+        local value = field.value.asStr()
+        local start: usize = 0
+        for i in 0..=value.len {
+            if i < value.len && value[i] != b',' { continue }
+            local coding = trimOws(value[start..i])
+            start = i + 1
+            if coding.len == 0 { continue }
+            members++
+            lastIsChunked = equalIgnoreCase(coding, "chunked")
+            if lastIsChunked { chunked++ }
+        }
+    }
+    if !lastIsChunked { return Result.Err(broken("chunked is not the last transfer coding")) }
+    if chunked > 1 { return Result.Err(broken("chunked twice")) }
+    if members > 1 { return Result.Err(HttpError.UnsupportedCoding) }
+    return Result.Ok(true)
+}
+
+export fn requestFraming(request: *Request) -> Result<Framing, HttpError> {
+    if request.headers.has("Transfer-Encoding") {
+        if request.version == Version.Http10 { return Result.Err(broken("Transfer-Encoding in HTTP/1.0")) }
+        if request.headers.has("Content-Length") { return Result.Err(broken("Content-Length with Transfer-Encoding")) }
+        checkChunked(&request.headers)?
+        if methodText(&request.method) == "CONNECT" { return Result.Err(broken("CONNECT with a body")) }
+        return Result.Ok(Framing.Chunked)
+    }
+    local length = contentLength(&request.headers)?.unwrapOr(0)
+    // What follows the head of a CONNECT belongs to the tunnel.
+    if length > 0 && methodText(&request.method) == "CONNECT" { return Result.Err(broken("CONNECT with a body")) }
+    return Result.Ok(length == 0 ? Framing.Empty : Framing.Length(length))
+}
+
+/// `method` is the one of the request that `response` answers.
+export fn responseFraming(method: str, response: *Response) -> Result<Framing, HttpError> {
+    local status = response.status
+    if method == "HEAD" || status < 200 || status == 204 || status == 304 || method == "CONNECT" && status < 300 {
+        return Result.Ok(Framing.Empty)
+    }
+    if response.headers.has("Transfer-Encoding") {
+        if response.version == Version.Http10 { return Result.Err(broken("Transfer-Encoding in HTTP/1.0")) }
+        checkChunked(&response.headers)?
+        return Result.Ok(Framing.Chunked)
+    }
+    local length = contentLength(&response.headers)?
+    if length.isNone() { return Result.Ok(Framing.UntilClose) }
+    local n = length.unwrap()
+    return Result.Ok(n == 0 ? Framing.Empty : Framing.Length(n))
+}
+
+/// Whether the sender of a head lets the connection carry another message (RFC 9112 section 9.3).
+export fn keepsAlive(version: Version, headers: *Headers) -> bool {
+    if headers.hasToken("Connection", "close") { return false }
+    return version != Version.Http10 || headers.hasToken("Connection", "keep-alive")
+}
+
+#if test
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "../error" import describe
+
+fn shown(framing: Result<Framing, HttpError>) -> String {
+    switch framing {
+        case Result.Err(e) { return describe(&e) }
+        case Result.Ok(f) {
+            switch f {
+                case Framing.Empty { return String("empty") }
+                case Framing.Length(n) { return format("{}", n) }
+                case Framing.Chunked { return String("chunked") }
+                case Framing.UntilClose { return String("close") }
+            }
+        }
+    }
+}
+
+/// The framing of a request with these fields, one "name: value" per line.
+fn ofRequest(fields: str) -> String {
+    local request = Request(Method.Post, "/")
+    addLines(&request.headers, fields)
+    return shown(requestFraming(&request))
+}
+
+fn ofResponse(method: str, status: u16, fields: str) -> String {
+    local response = Response(status)
+    addLines(&response.headers, fields)
+    return shown(responseFraming(method, &response))
+}
+
+fn addLines(headers: *Headers, lines: str) {
+    local all = String(lines)
+    for line in all.split("\n") {
+        local colon = line.find(":")
+        if colon < 0 { continue }
+        local at = colon as usize
+        headers.add(line.asStr()[0..at], trimOws(line.asStr()[at + 1..line.length()]))
+    }
+}
+#endif
+
+@test fn aRequestBodyEndsWhereItsFieldsSay() {
+    assert!(ofRequest("").equals("empty"))
+    assert!(ofRequest("Content-Length: 0").equals("empty"))
+    assert!(ofRequest("Content-Length: 5").equals("5"))
+    assert!(ofRequest("Content-Length: 5, 5\ncontent-length: 5").equals("5"))
+    assert!(ofRequest("Transfer-Encoding: Chunked").equals("chunked"))
+    assert!(ofRequest("Transfer-Encoding: , chunked").equals("chunked"))
+}
+
+@test fn contentLengthWithTransferEncodingIsRefused() {
+    local both = "malformed message: Content-Length with Transfer-Encoding"
+    assert!(ofRequest("Content-Length: 5\nTransfer-Encoding: chunked").equals(both))
+    assert!(ofRequest("Transfer-Encoding: chunked\nContent-Length: 5").equals(both))
+}
+
+@test fn lengthsThatDifferOrAreNoDigitsAreRefused() {
+    local different = "malformed message: different Content-Length values"
+    assert!(ofRequest("Content-Length: 5\nContent-Length: 6").equals(different))
+    assert!(ofRequest("Content-Length: 5, 6").equals(different))
+    for bad in ["Content-Length: +3", "Content-Length: -1", "Content-Length: 0x5", "Content-Length: 5 5", "Content-Length:",
+        "Content-Length: 5,", "Content-Length: 18446744073709551616"] {
+        assert!(ofRequest(*bad).equals("malformed message: invalid Content-Length"))
+    }
+}
+
+@test fn aTransferEncodingThatIsNotPlainChunkedIsRefused() {
+    local notLast = "malformed message: chunked is not the last transfer coding"
+    for bad in ["Transfer-Encoding: gzip", "Transfer-Encoding: chunked, gzip", "Transfer-Encoding: xchunked",
+        "Transfer-Encoding: chunked;a=b", "Transfer-Encoding: \"chunked\"", "Transfer-Encoding:", "Transfer-Encoding: identity",
+        "Transfer-Encoding: chunked\nTransfer-Encoding: identity"] {
+        assert!(ofRequest(*bad).equals(notLast))
+    }
+    assert!(ofRequest("Transfer-Encoding: chunked, chunked").equals("malformed message: chunked twice"))
+    assert!(ofRequest("Transfer-Encoding: gzip, chunked").equals("unsupported transfer coding"))
+}
+
+@test fn anOldVersionHasNoTransferEncoding() {
+    local request = Request(Method.Post, "/")
+    request.version = Version.Http10
+    request.headers.add("Transfer-Encoding", "chunked")
+    assert!(shown(requestFraming(&request)).equals("malformed message: Transfer-Encoding in HTTP/1.0"))
+}
+
+@test fn aResponseBodyDependsOnTheRequestAndTheStatus() {
+    assert!(ofResponse("GET", 200, "").equals("close"))
+    assert!(ofResponse("GET", 200, "Content-Length: 5").equals("5"))
+    assert!(ofResponse("HEAD", 200, "Content-Length: 5").equals("empty"))
+    assert!(ofResponse("GET", 304, "Content-Length: 5").equals("empty"))
+    assert!(ofResponse("GET", 204, "").equals("empty"))
+    assert!(ofResponse("GET", 100, "").equals("empty"))
+    assert!(ofResponse("CONNECT", 200, "Content-Length: 5").equals("empty"))
+    assert!(ofResponse("GET", 200, "Content-Length: 5\nTransfer-Encoding: chunked").equals("chunked"))
+    local different = "malformed message: different Content-Length values"
+    assert!(ofResponse("GET", 200, "Content-Length: 5\nContent-Length: 6").equals(different))
+}
+
+@test fn closingIsTheChoiceOfEitherSide() {
+    local headers = Headers()
+    assert!(keepsAlive(Version.Http11, &headers) && !keepsAlive(Version.Http10, &headers))
+    headers.add("Connection", "keep-alive")
+    assert!(keepsAlive(Version.Http10, &headers))
+    headers.add("Connection", "close")
+    assert!(!keepsAlive(Version.Http10, &headers) && !keepsAlive(Version.Http11, &headers))
+}

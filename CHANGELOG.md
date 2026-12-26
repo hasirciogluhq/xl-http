@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/hasirciogluhq/xl-http/compare/v0.4.0...v0.4.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* read HTTP/3 streams to their end and decide finished streams by number ([1f0ad40](https://github.com/hasirciogluhq/xl-http/commit/1f0ad40c64d7b0a616263cd1a41f6de440c89443))
+
 ## [0.4.0](https://github.com/hasirciogluhq/xl-http/compare/v0.3.0...v0.4.0) (2026-12-26)
 
 

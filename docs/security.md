@@ -42,7 +42,7 @@ writes a timeout and return it as `Err`.
 | MadeYouReset (CVE-2025-8671) | yes | resets this end is made to send count the same way | `resetsTheServerIsMadeToSendEndTheConnection` (h2/connection) |
 | CONTINUATION flood (CVE-2024-27316, CVE-2023-45288) | yes | at most 32 CONTINUATION frames and `maxHeaderList` bytes to a block | `anEndlessHeaderBlockEndsTheConnection` (h2/connection) |
 | HPACK bomb (CVE-2016-6581) and uncounted cookie bytes (CVE-2026-47774) | yes | every decoded field counts toward `maxHeaderList`, repeated table references included, before cookies are joined | `aHeaderListOverTheLimitEndsTheConnection` (h2/connection), `aListOverItsLimitStops` (h2/hpack/codec) |
-| Large headers or queued bodies held by a shut window (CVE-2026-49975, CVE-2019-9517) | yes | `maxStreams`, `maxHeaderList` per stream, and `maxQueued` for all streams together | `whatWaitsForClosedWindowsIsBoundedOverAllStreams`, `streamsOverTheLimitAreRefused` (h2/connection) |
+| Responses that pile up for a peer that does not take them (CVE-2019-9517) | yes | `maxStreams`, `maxHeaderList` per stream, and `maxQueued` for all streams together | `whatWaitsForClosedWindowsIsBoundedOverAllStreams`, `streamsOverTheLimitAreRefused` (h2/connection) |
 | Ping, settings, empty frame and priority floods (CVE-2019-9512, 9515, 9518) | yes | at most `maxIdleFrames` frames in a row that carry nothing; replies are written before the next frame is read | `floodsOfEmptyFramesEndTheConnection` (h2/connection) |
 | Empty header names (CVE-2019-9516) | yes | a name must be a token | `aMalformedRequestIsRefused` (fields) |
 | Priority tree churn (CVE-2019-9513) | no | there is no priority tree | |

@@ -23,8 +23,13 @@ export class H3Tunnel {
 
     /// Lets the connection take one QUIC event, keeping what it says for `next`. False when the connection is over.
     fn drive(self) -> Result<bool, i32> {
+        local more = self.connection.resume()
+        if more.isErr() { return Result.Err(codeOf(self.connection.fail(more.unwrapErr()))) }
         local got = self.connection.quic.next()
-        if got.isErr() { return Result.Err(got.unwrapErr()) }
+        if got.isErr() {
+            if self.connection.hasUnread() { return Result.Ok(true) }
+            return Result.Err(got.unwrapErr())
+        }
         local event = got.unwrap()
         if event.isNone() { return Result.Ok(false) }
         local handled = self.connection.handle(event.unwrap())

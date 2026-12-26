@@ -1,15 +1,37 @@
-// Answers requests on 127.0.0.1:8080, one connection at a time: the body of a request comes back as the answer.
+// Answers requests on 127.0.0.1:8080, one connection at a time: the body of a request comes back as the answer. A coded
+// request body is decoded, and the answer is coded when the request asks for it.
 //   xl run examples/server.xl
 from "std/str/string" import String
 from "std/str/fmtspec" import format
 from "std/collections/result" import Result
+from "std/collections/option" import Option
 from "std/io" import println
 from "std/sys" import sysTcpSocket, sysTcpListen, sysTcpAccept, sysClose
-from "../src/index" import HttpError, describe, Response, ServerConnection
+from "../src/index"
+    import HttpError, describe, Request, Response, ServerConnection, ContentEncoder, decodeRequest, encodingFor
 from "socket" import Socket
 
 define LOOPBACK = 0x7F000001
 define PORT = 8080
+
+const BODY_LIMIT: u64 = 65536       // of the body as it is sent and as it is decoded
+
+/// The body of a request, decoded when it is coded.
+fn bodyOf(server: *ServerConnection, request: *Request) -> Result<String, HttpError> {
+    local found = decodeRequest(request, BODY_LIMIT)?
+    if found.isNone() { return server.readAll(BODY_LIMIT as usize) }
+    local decoder = found.unwrap()
+    decoder.maxCoded = BODY_LIMIT
+    local body = String()
+    local piece = String()
+    while server.read(&piece, 16384)? > 0 {
+        decoder.push(&piece)?
+        while decoder.read(&body, 16384)? > 0 { }
+        piece.clear()
+    }
+    decoder.finish()?
+    return Result.Ok(body)
+}
 
 /// Serves the requests of one connection until it ends.
 fn serve(stream: Socket) -> Result<bool, HttpError> {
@@ -18,11 +40,21 @@ fn serve(stream: Socket) -> Result<bool, HttpError> {
         local next = server.readRequest()?
         if next.isNone() { break }
         local request = next.unwrap()
-        local body = server.readAll(65536)?
+        local body = bodyOf(&server, &request)?
         local response = Response(200)
         response.headers.add("Content-Type", "text/plain")
         if body.length() == 0 { body = format("{} {}\n", &request.method.name(), &request.target) }
-        server.respond(&response, &body)?
+        local coding = encodingFor(&request, &response, Option.Some(body.length() as u64))
+        if coding.isSome() {
+            // a server with many responses keeps one encoder for each coding and `reset`s it
+            local encoder = ContentEncoder(coding.unwrap())
+            local packed = String()
+            encoder.write(&body, &packed)?
+            encoder.finish(&packed)?
+            server.respond(&response, &packed)?
+        } else {
+            server.respond(&response, &body)?
+        }
     }
     return Result.Ok(true)
 }

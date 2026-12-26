@@ -78,7 +78,8 @@ export class FakeQuic {
     bidirectional: u64      // streams opened
     oneWay: u64
     writeLimit: usize       // bytes one write takes
-    closedWith: u64         // the code this end closed with; 0: not closed
+    readLimit: usize        // bytes one read gives, though more may be there
+    closedWith: u64        // the code this end closed with; 0: not closed
 
     fn init(self, client: bool) {
         self.peer = nil
@@ -88,6 +89,7 @@ export class FakeQuic {
         self.bidirectional = 0
         self.oneWay = 0
         self.writeLimit = 1048576
+        self.readLimit = 1048576
         self.closedWith = 0
     }
 
@@ -131,7 +133,8 @@ impl QuicConnection for FakeQuic {
     fn read(self, stream: u64, into: *String, max: usize) -> Result<QuicRead, i32> {
         local from_ = self.stream(stream)
         local left = from_.data.length() - from_.at
-        local n = left < max ? left : max
+        local most = max < self.readLimit ? max : self.readLimit
+        local n = left < most ? left : most
         into.append(from_.data.asStr()[from_.at..from_.at + n])
         from_.at += n
         return Result.Ok(QuicRead { count: n, fin: from_.fin && from_.at == from_.data.length() })

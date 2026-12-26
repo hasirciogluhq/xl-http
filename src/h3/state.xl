@@ -23,6 +23,8 @@ export enum H3Event {
     Reset(u64, u64)
     /// The peer takes no new requests; streams from this number on were not handled.
     GoAway(u64)
+    /// Nothing to report yet: the call did as much reading as one call does and more waits. Call `next` again.
+    Busy
 }
 
 /// What a QUIC stream is for.
@@ -46,6 +48,7 @@ export class H3Stream {
     announced: bool             // a `Body` event is out for them
     skipLeft: u64               // of a frame that is ignored
     blocked: bool               // its head waits for QPACK inserts
+    unread: bool                // QUIC has bytes it will not announce again
     total: u64                  // body bytes announced
     length: Option<u64>         // `content-length` of the peer
     headReceived: bool          // the request, or the final response
@@ -77,6 +80,7 @@ export class H3Stream {
         self.announced = false
         self.skipLeft = 0
         self.blocked = false
+        self.unread = false
         self.total = 0
         self.length = Option.None
         self.headReceived = false

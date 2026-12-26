@@ -101,7 +101,10 @@ local id = client.request(&request, false)?
 
 ## HTTP/3
 
-xl-http has no QUIC. Implement `QuicConnection` over one (ALPN `h3`):
+**HTTP/3 needs a QUIC transport that you bring; xl-http has none. It has only run against the in-memory fake of its own
+tests, never against a QUIC library or another HTTP/3 implementation, and the `QuicConnection` interface may still change.**
+
+Implement `QuicConnection` over your QUIC (ALPN `h3`). Reporting `Readable` once for new data is enough:
 
 ```xl
 export interface QuicConnection {
@@ -117,7 +120,8 @@ export interface QuicConnection {
 
 `Http3Connection` is then used like `Http2Connection`: `next` gives events, `request` or `takeRequest`, `respond`, `send`,
 `read`. Stream numbers are `u64`. Body bytes stay in QUIC until `read`, so call it until it gives 0 after a `Body` event.
-`h3Tunnel` is the `ByteStream` of an extended CONNECT (RFC 9220).
+`h3Tunnel` is the `ByteStream` of an extended CONNECT (RFC 9220). One call reads a bounded amount from each stream; when more
+waits and QUIC has no event, `next` gives `H3Event.Busy`, and calling it again goes on.
 
 ## Content coding (gzip, deflate)
 

@@ -1,21 +1,44 @@
-// Sends a POST to examples/server.xl and prints the answer.
+// Sends a POST to examples/server.xl, asks for a coded answer, and prints it decoded.
 //   xl run examples/client.xl
 from "std/str/string" import String
 from "std/io" import println
 from "std/collections/result" import Result
 from "std/sys" import sysTcpSocket, sysTcpConnect, sysClose
-from "../src/index" import HttpError, describe, Method, Request, ClientConnection
+from "../src/index"
+    import HttpError, describe, Method, Request, Response, ClientConnection, decodeResponse, ACCEPT_ENCODING
 from "socket" import Socket
 
 define LOOPBACK = 0x7F000001
 define PORT = 8080
 
+const BODY_LIMIT: u64 = 65536       // of the body as it is sent and as it is decoded
+
+/// The body of a response, decoded when it is coded.
+fn bodyOf(client: *ClientConnection, request: *Request, response: *Response) -> Result<String, HttpError> {
+    local found = decodeResponse(&request.method, response, BODY_LIMIT)?
+    if found.isNone() { return client.readAll(BODY_LIMIT as usize) }
+    local decoder = found.unwrap()
+    decoder.maxCoded = BODY_LIMIT
+    local body = String()
+    local piece = String()
+    while client.read(&piece, 16384)? > 0 {
+        decoder.push(&piece)?
+        while decoder.read(&body, 16384)? > 0 { }
+        piece.clear()
+    }
+    decoder.finish()?
+    return Result.Ok(body)
+}
+
 fn post(stream: Socket) -> Result<bool, HttpError> {
     local client = ClientConnection(stream)
     local request = Request(Method.Post, "/echo")
     request.headers.add("Host", "127.0.0.1:8080")
-    local response = client.send(&request, "hello\n")?
-    local body = client.readAll(65536)?
+    request.headers.add("Accept-Encoding", ACCEPT_ENCODING)
+    local text = String()
+    for i in 0..200 { text.append("hello\n") }
+    local response = client.send(&request, &text)?
+    local body = bodyOf(&client, &request, &response)?
     println("{} {}", response.status, &body)
     return Result.Ok(true)
 }

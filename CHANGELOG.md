@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/hasirciogluhq/xl-http/compare/v0.3.0...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* decode and encode gzip and deflate content codings on xl-compress ([252eac4](https://github.com/hasirciogluhq/xl-http/commit/252eac45c41ae25d4dd6f27346fd987251dddeee))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-http/compare/v0.2.0...v0.3.0) (2026-12-26)
 
 

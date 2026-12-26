@@ -1,0 +1,4 @@
+[package]
+name = "xl-http"
+description = "HTTP/1.1 types and connections over any byte stream, with no sockets of its own"
+root = "src"

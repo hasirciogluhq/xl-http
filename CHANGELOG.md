@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-http/compare/v0.2.0...v0.3.0) (2026-12-26)
+
+
+### Features
+
+* add HTTP/3 and QPACK over a QUIC connection of the caller ([4173dec](https://github.com/hasirciogluhq/xl-http/commit/4173decb34451f94f8be835b352ae65ef84b13e2))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-http/compare/v0.1.0...v0.2.0) (2026-12-26)
 
 

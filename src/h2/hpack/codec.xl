@@ -7,24 +7,19 @@ from "../../error" import HttpError, broken
 from "../../headers" import Headers
 from "../../coding/integer" import readInteger, writeInteger
 from "../../coding/huffman" import Huffman
-from "table" import DynamicTable, staticName, staticValue, STATIC_COUNT
+from "../../coding/table" import FieldTable
+from "table" import staticName, staticValue, STATIC_COUNT
 
 export define TABLE_SIZE = 4096     // what both ends start with, and the most the encoder uses
 
-/// Whether a field must never enter a table, where a guess could be confirmed by its effect on the size (RFC 7541
-/// section 7.1).
-export fn isSensitive(name: str) -> bool {
-    return name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie"
-}
-
 export class HpackDecoder {
-    table: DynamicTable
+    table: FieldTable
     huffman: Huffman
     allowed: usize              // the table size this end announced
     maxList: usize              // the most a decoded list may weigh, 32 more than its bytes per field
 
     fn init(self, allowed: usize, maxList: usize) {
-        self.table = DynamicTable(allowed)
+        self.table = FieldTable(allowed)
         self.huffman = Huffman()
         self.allowed = allowed
         self.maxList = maxList
@@ -56,7 +51,7 @@ export class HpackDecoder {
             name.append(staticName(i))
             if both { value.append(staticValue(i)) }
         } else {
-            local entry = self.table.entry(i)
+            local entry = self.table.newest(i - STATIC_COUNT - 1)
             name.append(&entry.name)
             if both { value.append(&entry.value) }
         }
@@ -113,12 +108,12 @@ export class HpackDecoder {
 }
 
 export class HpackEncoder {
-    table: DynamicTable
+    table: FieldTable
     huffman: Huffman
     update: Option<usize>       // the smallest capacity since the last block, when it changed
 
     fn init(self, capacity: usize) {
-        self.table = DynamicTable(capacity)
+        self.table = FieldTable(capacity)
         self.huffman = Huffman()
         self.update = Option.None
     }
@@ -165,7 +160,7 @@ export class HpackEncoder {
             if named == 0 { named = i }
         }
         for i in STATIC_COUNT + 1..STATIC_COUNT + 1 + self.table.count() {
-            local entry = self.table.entry(i)
+            local entry = self.table.newest(i - STATIC_COUNT - 1)
             if !entry.name.equals(name) { continue }
             if !sensitive && entry.value.equals(value) {
                 writeInteger(out, 0x80, 7, i as u64)
@@ -237,6 +232,7 @@ fn encoded(encoder: *HpackEncoder, list: str) -> String {
 }
 
 from "../../error" import describe
+from "../../fields" import isSensitive
 
 const REQUEST_1 = ":method: GET|:scheme: http|:path: /|:authority: www.example.com"
 const REQUEST_2 = ":method: GET|:scheme: http|:path: /|:authority: www.example.com|cache-control: no-cache"

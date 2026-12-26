@@ -1,16 +1,23 @@
-// A decoded field list as a request or a response and back (RFC 9113 section 8, RFC 8441): the pseudo-fields and what a
-// message must not hold. Nothing here does I/O; a list that breaks a rule resets its stream.
+// A decoded field list of HTTP/2 or HTTP/3 as a request or a response and back (RFC 9113 section 8, RFC 9114 section 4,
+// RFC 8441): the pseudo-fields and what a message must not hold. Nothing here does I/O; a list that breaks a rule resets its
+// stream.
 from "std/str/string" import String
 from "std/collections/option" import Option
 from "std/collections/result" import Result
 from "std/testing/assert" import assert
-from "../error" import HttpError, broken, refused
-from "../text" import isToken, isFieldText, parseDecimal, parseAuthority, trimOws
-from "../headers" import Headers, Field
-from "../method" import Method, methodText
-from "../message" import Request, Response, Version
+from "error" import HttpError, broken, refused
+from "text" import isToken, isFieldText, parseDecimal, parseAuthority, trimOws
+from "headers" import Headers, Field
+from "method" import Method, methodText
+from "message" import Request, Response
 
 fn bad<T>(what: str) -> Result<T, HttpError> { return Result.Err(broken(what)) }
+
+/// Whether a field must never enter a compression table, where a guess could be confirmed by its effect on the size
+/// (RFC 7541 section 7.1, RFC 9204 section 7.1).
+export fn isSensitive(name: str) -> bool {
+    return name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie"
+}
 
 /// Fields that belong to one connection of HTTP/1.1 and must not be in a message (section 8.2.2).
 fn isConnectionField(name: str) -> bool {
@@ -97,7 +104,6 @@ export fn requestHead(fields: *Headers, extended: bool, lengthOut: *Option<u64>)
     local parsed = Method.parse(&method.unwrap())
     if parsed.isNone() { return bad<Request>("invalid :method") }
     local request = Request(parsed.unwrap(), "")
-    request.version = Version.Http2
     local connect = methodText(&request.method) == "CONNECT"
     if protocol.isSome() && (!connect || !extended) { return bad<Request>(":protocol was not allowed") }
 
@@ -160,7 +166,6 @@ export fn responseHead(fields: *Headers, lengthOut: *Option<u64>) -> Result<Resp
     local code = parseDecimal(text.asStr()).unwrapOr(0)
     if text.length() != 3 || code < 100 || code == 101 { return bad<Response>("invalid :status") }
     local response = Response(code as u16)
-    response.version = Version.Http2
     response.headers = headers
     *lengthOut = length
     return Result.Ok(response)
@@ -233,7 +238,7 @@ export fn responseFields(response: *Response) -> Result<Headers, HttpError> {
 from "std/str/fmtspec" import format
 
 #if test
-from "../error" import describe
+from "error" import describe
 
 /// A list from "name=value" items joined by "|".
 fn list(text: str) -> Headers {

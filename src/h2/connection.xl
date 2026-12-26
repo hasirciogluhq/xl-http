@@ -10,7 +10,7 @@ from "../error" import HttpError, broken, refused, describe
 from "../stream" import ByteStream, Wire
 from "../headers" import Headers
 from "../method" import Method, methodText
-from "../message" import Request, Response
+from "../message" import Request, Response, Version
 from "frame"
     import Frame, Content, HEADER_SIZE, DEFAULT_FRAME_SIZE, LARGEST_FRAME_SIZE, PREFACE, DATA, HEADERS, PRIORITY, RST_STREAM,
     SETTINGS, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION, PRIORITY_UPDATE, END_STREAM, ACK, END_HEADERS, HAS_PRIORITY,
@@ -19,8 +19,8 @@ from "frame"
     MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE, ENABLE_CONNECT_PROTOCOL, NO_RFC7540_PRIORITIES, has, readNumber, writeNumber,
     parseHeader, writeHeader, writeFrame, writeSetting, writeRstStream, writeWindowUpdate, writeGoAway, checkHeader,
     contentOf, failure
-from "fields" import requestHead, responseHead, trailerFields, requestFields, responseFields, addFields
-from "hpack/codec" import HpackDecoder, HpackEncoder, isSensitive, TABLE_SIZE
+from "../fields" import requestHead, responseHead, trailerFields, requestFields, responseFields, addFields, isSensitive
+from "hpack/codec" import HpackDecoder, HpackEncoder, TABLE_SIZE
 from "state" import StreamState, H2Event
 
 const LARGEST_WINDOW: i64 = 2147483647
@@ -466,6 +466,7 @@ export class Http2Connection {
         local read = requestHead(&fields, self.limits.connectProtocol, &length)
         if read.isErr() { return self.streamError(id, PROTOCOL_ERROR) }
         local request = read.unwrap()
+        request.version = Version.Http2
         local stream = StreamState(id, self.peerWindow, self.limits.window as i64)
         stream.headReceived = true
         stream.length = length
@@ -495,6 +496,7 @@ export class Http2Connection {
             local read = responseHead(fields, &length)
             if read.isErr() { return self.streamError(id, PROTOCOL_ERROR) }
             local response = read.unwrap()
+            response.version = Version.Http2
             local status = response.status
             if status < 200 {
                 stream.interim++

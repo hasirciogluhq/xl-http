@@ -1,10 +1,6 @@
-// The tables of HPACK (RFC 7541 sections 2.3 and 4): the fixed one of the specification and the one that both ends build.
-from "std/str/string" import String
-from "std/collections/vec" import Vec
+// The static table of HPACK (RFC 7541 appendix A). Index 62 and up is the dynamic table, newest first.
 from "std/testing/assert" import assert
-from "../../headers" import Field
 
-const ENTRY_OVERHEAD: usize = 32        // counted for each entry (section 4.1)
 export const STATIC_COUNT: usize = 61
 
 /// The name of static entry `index`, 1 to 61.
@@ -87,68 +83,7 @@ export fn staticValue(index: usize) -> str {
     }
 }
 
-/// The entries both ends keep, addressed behind the static ones: index 62 is the newest.
-export class DynamicTable {
-    entries: Vec<Field>         // oldest first
-    size: usize                 // the sum of the entry sizes
-    capacity: usize
-
-    fn init(self, capacity: usize) {
-        self.entries = Vec<Field>()
-        self.size = 0
-        self.capacity = capacity
-    }
-
-    fn count(self) -> usize { return self.entries.length() }
-
-    /// The entry of `index`, from 62 on; `index` must be at most 61 + `count()`.
-    fn entry(self, index: usize) -> *Field { return self.entries.get(self.entries.length() + STATIC_COUNT - index) }
-
-    fn evictUntil(self, most: usize) {
-        while self.size > most {
-            local old = self.entries.remove(0)
-            self.size -= old.name.length() + old.value.length() + ENTRY_OVERHEAD
-        }
-    }
-
-    fn setCapacity(self, capacity: usize) {
-        self.capacity = capacity
-        self.evictUntil(capacity)
-    }
-
-    /// Adds the newest entry and drops the oldest ones that no longer fit. An entry larger than the table empties it.
-    fn add(self, name: str, value: str) {
-        local need = name.len + value.len + ENTRY_OVERHEAD
-        if need > self.capacity {
-            self.evictUntil(0)
-            return
-        }
-        self.evictUntil(self.capacity - need)
-        self.entries.push(Field(String(name), String(value)))
-        self.size += need
-    }
-}
-
 #if test
-@test fn theNewestEntryComesFirst() {
-    local table = DynamicTable(100)
-    table.add("a", "1")
-    table.add("b", "2")
-    assert!(table.size == 68 && table.entry(62).name.equals("b") && table.entry(63).name.equals("a"))
-    table.add("c", "3")
-    assert!(table.count() == 2 && table.entry(63).name.equals("b"))
-}
-
-@test fn anEntryThatDoesNotFitEmptiesTheTable() {
-    local table = DynamicTable(40)
-    table.add("a", "1")
-    table.add("name", "a long value")
-    assert!(table.count() == 0 && table.size == 0)
-    table.add("a", "1")
-    table.setCapacity(0)
-    assert!(table.count() == 0)
-}
-
 @test fn theStaticTableHasItsEnds() {
     assert!(staticName(1) == ":authority" && staticName(61) == "www-authenticate")
     assert!(staticName(8) == ":status" && staticValue(8) == "200" && staticValue(16) == "gzip, deflate")

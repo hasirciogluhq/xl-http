@@ -1,0 +1,73 @@
+// The dynamic table that HPACK and QPACK build: field lines, first in first out, bounded by the sum of their sizes
+// (RFC 7541 section 4, RFC 9204 section 3.2). How an index maps to an entry is each one's own business.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/testing/assert" import assert
+from "../headers" import Field
+
+export const ENTRY_OVERHEAD: usize = 32     // counted for each entry
+
+export class FieldTable {
+    entries: Vec<Field>         // oldest first
+    size: usize                 // the sum of the entry sizes
+    capacity: usize
+    inserted: u64               // all entries ever added
+
+    fn init(self, capacity: usize) {
+        self.entries = Vec<Field>()
+        self.size = 0
+        self.capacity = capacity
+        self.inserted = 0
+    }
+
+    fn count(self) -> usize { return self.entries.length() }
+
+    /// The entry `age` places from the newest one, which is 0; `age` must be under `count()`.
+    fn newest(self, age: usize) -> *Field { return self.entries.get(self.entries.length() - 1 - age) }
+
+    fn evictUntil(self, most: usize) {
+        while self.size > most {
+            local old = self.entries.remove(0)
+            self.size -= old.name.length() + old.value.length() + ENTRY_OVERHEAD
+        }
+    }
+
+    fn setCapacity(self, capacity: usize) {
+        self.capacity = capacity
+        self.evictUntil(capacity)
+    }
+
+    /// Adds the newest entry and drops the oldest ones that no longer fit. False for an entry larger than the table, which
+    /// empties it. `name` and `value` must not point into this table: eviction comes first.
+    fn add(self, name: str, value: str) -> bool {
+        local need = name.len + value.len + ENTRY_OVERHEAD
+        if need > self.capacity {
+            self.evictUntil(0)
+            return false
+        }
+        self.evictUntil(self.capacity - need)
+        self.entries.push(Field(String(name), String(value)))
+        self.size += need
+        self.inserted++
+        return true
+    }
+}
+
+#if test
+@test fn theOldestEntriesMakeRoom() {
+    local table = FieldTable(100)
+    assert!(table.add("a", "1") && table.add("b", "2"))
+    assert!(table.size == 68 && table.newest(0).name.equals("b") && table.newest(1).name.equals("a"))
+    assert!(table.add("c", "3") && table.count() == 2 && table.newest(1).name.equals("b") && table.inserted == 3)
+}
+
+@test fn anEntryThatDoesNotFitEmptiesTheTable() {
+    local table = FieldTable(40)
+    table.add("a", "1")
+    assert!(!table.add("name", "a long value"))
+    assert!(table.count() == 0 && table.size == 0)
+    table.add("a", "1")
+    table.setCapacity(0)
+    assert!(table.count() == 0)
+}
+#endif

@@ -25,6 +25,7 @@ fn answer(server: *Http2Connection, id: u32, head: *String, body: *String) -> Re
 /// Serves the streams of one connection until it ends. It keeps one request at a time per stream in the order they end.
 fn serve(stream: Socket) -> Result<bool, HttpError> {
     local server = Http2Connection(stream, Http2Role.Server)
+    server.limits.maxUnread = 4194304           // of all streams together: 20 KiB at once for each of 100
     local head = String()
     local body = String()
     while true {

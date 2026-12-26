@@ -46,7 +46,9 @@ Status of each part: done, partial or not done. Tests are in `src`, named with t
 
 ## RFC 9113, HTTP/2
 
-h2spec 2.6.0 against `examples/h2server.xl` passes 144 of 146 cases. The two others expect an error for a stream that depends
+h2spec 2.6.0 against `examples/h2server.xl`, which sets `maxUnread` to 4 MiB, passes 144 of 146 cases. With a budget that
+gives a stream under 16 KiB it also fails the case that sends 16 KiB without looking at the window. The two others expect an
+error for a stream that depends
 on itself, a rule of RFC 7540 that RFC 9113 no longer has. curl with `--http2-prior-knowledge` works against the same server.
 These runs are done by hand, not in CI.
 

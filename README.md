@@ -81,11 +81,42 @@ while true {
 A client calls `request(&request, end)` for a stream number, then `send`, and reads the same events with `takeResponse`.
 `shutdown` stops new streams and lets the open ones finish. Set `limits` before the first call.
 
+### Limits of a server
+
+- `limits.maxUnread` bounds the received and unread bytes of all streams together (at least 65535). Each stream gets a small
+  share at once, `maxUnread / (2 * maxStreams)`, and more, up to `limits.window`, while it is read, so streams nobody reads
+  do not block the others. It takes the place of `limits.connectionWindow`, which is the bound without it. A share under
+  16 KiB makes uploads slow, and a peer that sends without looking at the window is reset: 4 MiB suits 100 streams.
+- A request you turn away because your own handlers are busy is `refuse(id)`, not `reset`: it counts toward `maxResets`.
+- `queued(id)` is what `send` has not been able to put out, and `sendRoom(id)` what it still takes.
+
+### One stream as a `ByteStream`
+
+| Program | Use |
+| --- | --- |
+| The tunnel is the only thing going on: one thread, one stream at a time | `h2Tunnel`: its `read` and `write` drive the connection |
+| A server or client with many streams at once, one task per stream | `h2Channel`: it reads nothing and waits for the task that owns the connection |
+
+The owner of a connection with channels runs this loop, and `StreamWait.wait` of a channel returns after the next turn:
+
+```xl
+while connection.step()? {                  // one frame
+    while true {
+        local event = connection.poll()     // Option<H2Event>, nothing is read
+        if event.isNone() { break }
+        handle(event.unwrap())
+    }
+    wakeTheChannels()                       // after every frame: a window opens without an event
+}
+```
+
+All of it runs on the thread of the connection, and the `write` of its `ByteStream` must only queue the bytes.
+
 ### Extended CONNECT (RFC 8441)
 
 This is how WebSocket runs on HTTP/2. The server sets `limits.connectProtocol` and reads the protocol in
 `request.protocol`. The client sends a request with `Method.Connect` and `request.protocol` set, once
-`allowsConnectProtocol()` is true. After a 2xx answer, `h2Tunnel(&connection, id)` gives both ends a `ByteStream`, as
+`allowsConnectProtocol()` is true. After a 2xx answer, `h2Tunnel(&connection, id)` (or `h2Channel`) gives a `ByteStream`, as
 `Upgraded` does in HTTP/1.1. A server calls `respond(id, &response, false)` first; a client calls `takeResponse(id)` first.
 
 `Url.parse` takes `http` and `https` only. A WebSocket client maps `ws` to `http` and `wss` to `https` before parsing, then

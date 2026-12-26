@@ -125,6 +125,15 @@ export class ServerConnection {
         return sent
     }
 
+    /// The bytes received and not used yet: more than 0 between requests means the next one has begun to arrive.
+    fn buffered(self) -> usize { return self.wire.buffered() }
+
+    /// The bytes of the request body still to come, when the request declared its length.
+    fn remaining(self) -> Option<u64> { return self.reader.remaining() }
+
+    /// Whether the request body was read to its end.
+    fn bodyDone(self) -> bool { return self.reader.done() }
+
     fn canRead(self) -> bool { return self.state == ServerState.Reading || self.state == ServerState.Responding }
 
     /// Appends at least one and at most `max` bytes of the request body to `out`: the count, 0 at its end. A client that waits

@@ -1,5 +1,6 @@
 // One stream of an HTTP/2 connection as a `ByteStream`: what a CONNECT or an extended CONNECT (RFC 8441) opened. It reads and
-// writes like the raw stream of an HTTP/1.1 upgrade, so a protocol above need not know which it got.
+// writes like the raw stream of an HTTP/1.1 upgrade, so a protocol above need not know which it got. `H2Tunnel` drives the
+// connection itself; `H2Channel` waits for whoever drives it.
 from "std/str/string" import String
 from "std/collections/result" import Result
 from "std/collections/option" import Option
@@ -27,6 +28,73 @@ export class H2Tunnel {
 export fn h2Tunnel(connection: *Http2Connection, id: u32) -> Option<H2Tunnel> {
     if !connection.quieten(id) { return Option.None }
     return Option.Some(H2Tunnel(connection, id))
+}
+
+/// How an `H2Channel` waits.
+export interface StreamWait {
+    /// Suspends until the owner of the connection has read another frame (`step`). False when the connection is over.
+    fn wait(self) -> Result<bool, i32>
+}
+
+/// A tunnel stream that reads nothing from the connection: many of them work side by side while one task drives it with
+/// `step` and `poll` and wakes their waits after every frame. It borrows the connection and the wait. Everything runs on the
+/// thread of the connection, and the `write` of the connection's stream must only queue: a write that suspends there lets
+/// another task change what is being written.
+export class H2Channel {
+    connection: *Http2Connection
+    id: u32
+    signal: StreamWait
+
+    fn init(self, connection: *Http2Connection, id: u32, signal: StreamWait) {
+        self.connection = connection
+        self.id = id
+        self.signal = signal
+    }
+
+    /// Ends this side; the peer reads the end of the stream.
+    fn close(self) -> Result<bool, HttpError> { return self.connection.send(self.id, "", true) }
+
+    /// Waits for the owner; an error when the connection is over and nothing more will happen.
+    fn pause(self) -> Result<bool, i32> {
+        if !self.signal.wait()? { return Result.Err(-1) }
+        return Result.Ok(true)
+    }
+}
+
+/// The stream `id` as a channel, under the same condition as `h2Tunnel`. Its events still come: the owner may use them to
+/// wake only the channel they name, and must wake all writers after every frame, as a window opens without an event.
+export fn h2Channel(connection: *Http2Connection, id: u32, signal: StreamWait) -> Option<H2Channel> {
+    if !connection.isTunnel(id) { return Option.None }
+    return Option.Some(H2Channel(connection, id, signal))
+}
+
+impl ByteStream for H2Channel {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        while true {
+            local got = self.connection.read(self.id, into, max)
+            switch got {
+                case Result.Err(e) { return Result.Err(codeOf(e)) }
+                case Result.Ok(n) {
+                    if n > 0 || max == 0 || self.connection.hasEnded(self.id) { return Result.Ok(n) }
+                }
+            }
+            self.pause()?
+        }
+        return Result.Ok(0)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        if data.len == 0 { return Result.Ok(0) }
+        while self.connection.sendRoom(self.id) == 0 {
+            if !self.connection.takesBody(self.id) { return Result.Ok(0) }
+            self.pause()?
+        }
+        local room = self.connection.sendRoom(self.id)
+        local n = data.len < room ? data.len : room
+        local sent = self.connection.send(self.id, data[0..n], false)
+        if sent.isErr() { return Result.Err(codeOf(sent.unwrapErr())) }
+        return Result.Ok(n)
+    }
 }
 
 fn codeOf(error: HttpError) -> i32 {

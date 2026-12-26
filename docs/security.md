@@ -1,7 +1,7 @@
 # Security
 
-What xl-http does against known attacks on HTTP/1.1 and HTTP/2, and the test that shows it. The list holds the attacks that
-were looked up; it does not cover every advisory. HTTP/3 is not implemented yet.
+What xl-http does against known attacks on HTTP, and the test that shows it. The list holds the attacks that were looked up;
+it does not cover every advisory. Attacks on QUIC itself are for the QUIC transport of the caller.
 
 The package opens no socket and keeps no time. A slow or silent peer is stopped by the stream of the caller: give reads and
 writes a timeout and return it as `Err`.
@@ -44,17 +44,35 @@ writes a timeout and return it as `Err`.
 | HPACK bomb (CVE-2016-6581) and uncounted cookie bytes (CVE-2026-47774) | yes | every decoded field counts toward `maxHeaderList`, repeated table references included, before cookies are joined | `aHeaderListOverTheLimitEndsTheConnection` (h2/connection), `aListOverItsLimitStops` (h2/hpack/codec) |
 | Large headers or queued bodies held by a shut window (CVE-2026-49975, CVE-2019-9517) | yes | `maxStreams`, `maxHeaderList` per stream, and `maxQueued` for all streams together | `whatWaitsForClosedWindowsIsBoundedOverAllStreams`, `streamsOverTheLimitAreRefused` (h2/connection) |
 | Ping, settings, empty frame and priority floods (CVE-2019-9512, 9515, 9518) | yes | at most `maxIdleFrames` frames in a row that carry nothing; replies are written before the next frame is read | `floodsOfEmptyFramesEndTheConnection` (h2/connection) |
-| Empty header names (CVE-2019-9516) | yes | a name must be a token | `aMalformedRequestIsRefused` (h2/fields) |
+| Empty header names (CVE-2019-9516) | yes | a name must be a token | `aMalformedRequestIsRefused` (fields) |
 | Priority tree churn (CVE-2019-9513) | no | there is no priority tree | |
 | Data dribble (CVE-2019-9511) | partly | what waits is bounded by `maxQueued`; small windows still cost many small frames | `whatWaitsForClosedWindowsIsBoundedOverAllStreams` (h2/connection) |
 | Window overflow | yes | `FLOW_CONTROL_ERROR` | `windowsDoNotOverflow` (h2/connection) |
 | Frames against the stream state | yes | connection or stream error; frames for a stream the peer reset are not dropped silently | `framesAgainstTheStreamStateEndTheConnection`, `framesOnAClosedStreamAreNotSilentlyDropped` (h2/connection) |
-| Smuggling into HTTP/1.1 by CR, LF, NUL, upper case, connection fields or a second `Host` | yes | the request is malformed and its stream reset | `aMalformedRequestIsRefused` (h2/fields) |
+| Smuggling into HTTP/1.1 by CR, LF, NUL, upper case, connection fields or a second `Host` | yes | the request is malformed and its stream reset | `aMalformedRequestIsRefused` (fields) |
 | A body that differs from `content-length` | yes | the stream is reset | `aBodyThatDiffersFromItsLengthResetsTheStream` (h2/connection) |
 | Server push | yes | disabled in the settings; a `PUSH_PROMISE` ends the connection; a server sends none | `pushIsRefused` (h2/connection) |
 | Secrets learned from header compression | yes | `authorization`, `cookie` and their kin are never put in the table | `aSensitiveFieldEntersNoTable` (h2/hpack/codec) |
 
 A stream that stalls without a frame is not noticed: put a timeout on the stream and `reset` what waits too long.
+
+## HTTP/3 and QPACK
+
+| Attack or advisory | Applies | Defence | Test (file in `src`) |
+| --- | --- | --- | --- |
+| Unlimited or leaked blocked streams (CVE-2026-48748, CVE-2026-142453) | yes | at most `blockedStreams`, also when it is 0; an abandoned stream frees its place | `moreBlockedStreamsThanAllowedEndTheConnection`, `anAbandonedStreamGivesItsBlockedSlotBack` (h3/connection) |
+| Encoder stream that grows the buffer (CVE-2026-100662) | yes | a string longer than the table could hold is refused from its length | `brokenInstructionsAreRefused` (h3/qpack/codec) |
+| Endless prefixed integer (CVE-2026-100661) | yes | refused after 11 bytes | `brokenInstructionsAreRefused`, `brokenSectionsAreRefused` (h3/qpack/codec) |
+| Field section or trailers that expand (QPACK bomb, CVE-2025-64702, CVE-2026-40898) | yes | heads and trailers count decoded against `maxHeaderList` | `brokenSectionsAreRefused` (h3/qpack/codec), `trailersCountAgainstTheHeadLimit`, `aLargeHeadResetsItsStream` (h3/connection) |
+| Huge table capacity asked of the encoder (CVE-2026-147414) | no | the encoder uses no dynamic table | |
+| Unbounded unknown or empty frames | yes | at most `maxIdleFrames` in a row; ignored payloads are not kept | `floodsOfIgnoredFramesEndTheConnection` (h3/connection) |
+| Many reset requests | yes | past `maxResets` the connection ends with `H3_EXCESSIVE_LOAD` | `manyResetRequestsEndTheConnection` (h3/connection) |
+| Second or closed control and QPACK streams | yes | connection error | `eachCriticalStreamComesOnce`, `theControlStreamStartsWithSettingsAndStaysOpen` (h3/connection) |
+| Frames on the wrong stream, HTTP/2 frames and settings | yes | connection error | `requestStreamsTakeOnlyTheirFrames`, `badSettingsAreRefused` (h3/connection) |
+| Smuggling into HTTP/1.1 by malformed fields | yes | the same checks as HTTP/2 | `aMalformedRequestIsRefused` (fields), `aMalformedOrIncompleteRequestResetsItsStream` (h3/connection) |
+| A body that differs from `content-length` | yes | the stream is reset | `aBodyThatDiffersFromItsLengthResetsTheStream` (h3/connection) |
+| Bodies piling up for a slow reader | yes | body bytes stay in QUIC until `read` | `aBodyStaysInQuicUntilItIsRead` (h3/connection) |
+| Replayed 0-RTT requests | yes, not handled | the caller's QUIC must not accept 0-RTT, or must hand over only requests that are safe to replay | |
 
 ## Semantics helpers
 

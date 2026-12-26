@@ -1,0 +1,104 @@
+// HTTP/3 frames (RFC 9114 section 7) and the variable-length integers of QUIC they are made of (RFC 9000 section 16). No I/O.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+
+export const DATA: u64 = 0
+export const HEADERS: u64 = 1
+export const CANCEL_PUSH: u64 = 3
+export const SETTINGS: u64 = 4
+export const PUSH_PROMISE: u64 = 5
+export const GOAWAY: u64 = 7
+export const MAX_PUSH_ID: u64 = 13
+export const PRIORITY_UPDATE: u64 = 984832      // RFC 9218, for a request stream
+
+// Unidirectional stream types.
+export const CONTROL_STREAM: u64 = 0
+export const PUSH_STREAM: u64 = 1
+export const ENCODER_STREAM: u64 = 2
+export const DECODER_STREAM: u64 = 3
+
+// Settings.
+export const QPACK_MAX_TABLE_CAPACITY: u64 = 1
+export const MAX_FIELD_SECTION_SIZE: u64 = 6
+export const QPACK_BLOCKED_STREAMS: u64 = 7
+export const ENABLE_CONNECT_PROTOCOL: u64 = 8
+
+// Error codes (section 8.1).
+export const H3_NO_ERROR: u64 = 256
+export const H3_GENERAL_PROTOCOL_ERROR: u64 = 257
+export const H3_INTERNAL_ERROR: u64 = 258
+export const H3_STREAM_CREATION_ERROR: u64 = 259
+export const H3_CLOSED_CRITICAL_STREAM: u64 = 260
+export const H3_FRAME_UNEXPECTED: u64 = 261
+export const H3_FRAME_ERROR: u64 = 262
+export const H3_EXCESSIVE_LOAD: u64 = 263
+export const H3_ID_ERROR: u64 = 264
+export const H3_SETTINGS_ERROR: u64 = 265
+export const H3_MISSING_SETTINGS: u64 = 266
+export const H3_REQUEST_REJECTED: u64 = 267
+export const H3_REQUEST_CANCELLED: u64 = 268
+export const H3_REQUEST_INCOMPLETE: u64 = 269
+export const H3_MESSAGE_ERROR: u64 = 270
+
+export const LARGEST_NUMBER: u64 = 4611686018427387903      // 2^62 - 1
+
+/// Appends `value`, at most `LARGEST_NUMBER`, in the fewest bytes.
+export fn writeNumber(out: *String, value: u64) {
+    local form: u64 = value < 64 ? 0 : value < 16384 ? 1 : value < 1073741824 ? 2 : 3
+    local width: usize = 1 << form as usize
+    for i in 0..width {
+        local byte = value >> ((width - 1 - i) * 8) as u64 & 255
+        if i == 0 { byte |= form << 6 }
+        out.push(byte as u8)
+    }
+}
+
+/// The integer at `data[*at..]`, moving `at` past it; None while its bytes are not all there.
+export fn readNumber(data: str, at: *usize) -> Option<u64> {
+    if *at >= data.len { return Option.None }
+    local width: usize = 1 << (data[*at] >> 6) as usize
+    if data.len - *at < width { return Option.None }
+    local value = (data[*at] & 63) as u64
+    for i in 1..width { value = value << 8 | data[*at + i] as u64 }
+    *at = *at + width
+    return Option.Some(value)
+}
+
+export fn writeFrame(out: *String, kind: u64, payload: str) {
+    writeNumber(out, kind)
+    writeNumber(out, payload.len as u64)
+    out.append(payload)
+}
+
+export fn writeSetting(out: *String, id: u64, value: u64) {
+    writeNumber(out, id)
+    writeNumber(out, value)
+}
+
+/// The frame types of HTTP/2 that HTTP/3 has no use for and refuses (section 7.2.8).
+export fn isHttp2Frame(kind: u64) -> bool { return kind == 2 || kind == 6 || kind == 8 || kind == 9 }
+
+/// The settings of HTTP/2 that HTTP/3 refuses (section 7.2.4.1).
+export fn isHttp2Setting(id: u64) -> bool { return id == 0 || id >= 2 && id <= 5 }
+
+#if test
+@test fn theIntegersOfRfc9000ReadBack() {
+    local out = String()
+    writeNumber(&out, 151288809941952652)
+    writeNumber(&out, 494878333)
+    writeNumber(&out, 15293)
+    writeNumber(&out, 37)
+    assert!(out.equals("\xc2\x19\x7c\x5e\xff\x14\xe8\x8c\x9d\x7f\x3e\x7d\x7b\xbd\x25"))
+    local at: usize = 0
+    for want in [151288809941952652, 494878333, 15293, 37] {
+        assert!(readNumber(out.asStr(), &at).unwrap() == *want as u64)
+    }
+    assert!(readNumber(out.asStr(), &at).isNone())
+    local longest: usize = 8
+    for n in 1..longest {
+        local first: usize = 0
+        assert!(readNumber(out.asStr()[0..n], &first).isNone() && first == 0)
+    }
+}
+#endif

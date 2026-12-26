@@ -1,0 +1,475 @@
+// QPACK (RFC 9204): a field list to a field section and back, and the instructions of the encoder stream. The decoder keeps a
+// dynamic table as the peer builds it. The encoder uses the static table and literals only, which the specification allows:
+// it never blocks a stream of the peer and needs no stream of its own.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../../error" import HttpError
+from "../../headers" import Headers
+from "../../coding/integer" import readInteger, writeInteger
+from "../../coding/huffman" import Huffman
+from "../../coding/table" import FieldTable
+from "table" import staticName, staticValue, STATIC_COUNT
+
+export const DECOMPRESSION_FAILED: u64 = 512
+export const ENCODER_STREAM_ERROR: u64 = 513
+export const DECODER_STREAM_ERROR: u64 = 514
+
+const INTEGER_BYTES: usize = 11         // the longest integer that can be read; more bytes and still none is an error
+
+fn wrong<T>(code: u64, what: str) -> Result<T, HttpError> {
+    return Result.Err(HttpError.Protocol(code, String(what)))
+}
+
+export class QpackDecoder {
+    table: FieldTable
+    huffman: Huffman
+    maxCapacity: usize          // what this end announced
+    maxList: usize              // the most a decoded list may weigh, 32 more than its bytes per field
+    acknowledged: u64           // inserts the peer was told about
+
+    /// `maxCapacity` is what SETTINGS_QPACK_MAX_TABLE_CAPACITY says to the peer.
+    fn init(self, maxCapacity: usize, maxList: usize) {
+        self.table = FieldTable(0)
+        self.huffman = Huffman()
+        self.maxCapacity = maxCapacity
+        self.maxList = maxList
+        self.acknowledged = 0
+    }
+
+    /// A string whose length has `prefix` bits, with the Huffman flag above them, into `into`. None while its bytes are not all
+    /// there.
+    fn string(self, data: str, at: *usize, prefix: u32, into: *String, most: usize, code: u64) -> Result<bool, HttpError> {
+        if *at >= data.len { return Result.Ok(false) }
+        local coded = data[*at] & (1 << prefix) as u8 != 0
+        local start = *at
+        local length = readInteger(data, at, prefix)
+        if length.isNone() {
+            if data.len - start >= INTEGER_BYTES { return wrong<bool>(code, "integer too large") }
+            return Result.Ok(false)
+        }
+        // no code is longer than 30 bits, so more than four bytes to a symbol cannot fit
+        if length.unwrapOr(0) > (most * 4 + 4) as u64 { return wrong<bool>(code, "string too long") }
+        local n = length.unwrap() as usize
+        if n > data.len - *at { return Result.Ok(false) }
+        local text = data[*at..*at + n]
+        *at = *at + n
+        if coded {
+            local decoded = self.huffman.decode(text, into, most)
+            if decoded.isErr() { return wrong<bool>(code, "string too long or badly coded") }
+        } else {
+            if n > most { return wrong<bool>(code, "string too long") }
+            into.append(text)
+        }
+        return Result.Ok(true)
+    }
+
+    // ---- the encoder stream ----
+
+    /// Carries out the whole instructions at the start of `data` and gives the number of bytes they took; a cut instruction
+    /// stays for the next call. Any error ends the connection.
+    fn instructions(self, data: str) -> Result<usize, HttpError> {
+        local done: usize = 0
+        local name = String()
+        local value = String()
+        while done < data.len {
+            local at = done
+            name.clear()
+            value.clear()
+            if !self.instruction(data, &at, &name, &value)? { break }
+            done = at
+        }
+        return Result.Ok(done)
+    }
+
+    fn instruction(self, data: str, at: *usize, name: *String, value: *String) -> Result<bool, HttpError> {
+        local first = data[*at]
+        local room = self.table.capacity > 32 ? self.table.capacity - 32 : 0
+        if first & 0x80 != 0 {
+            // insert with the name of another entry
+            local index = readInteger(data, at, 6)
+            if index.isNone() { return self.cut(data, *at) }
+            if first & 0x40 != 0 {
+                local i = index.unwrap()
+                if i >= STATIC_COUNT as u64 { return wrong<bool>(ENCODER_STREAM_ERROR, "no such static entry") }
+                name.append(staticName(i as usize))
+            } else {
+                local age = index.unwrap()
+                if age >= self.table.count() as u64 { return wrong<bool>(ENCODER_STREAM_ERROR, "no such entry") }
+                name.append(&self.table.newest(age as usize).name)
+            }
+            if !self.string(data, at, 7, value, room, ENCODER_STREAM_ERROR)? { return Result.Ok(false) }
+        } else if first & 0x40 != 0 {
+            // insert with a literal name
+            if !self.string(data, at, 5, name, room, ENCODER_STREAM_ERROR)? { return Result.Ok(false) }
+            if !self.string(data, at, 7, value, room, ENCODER_STREAM_ERROR)? { return Result.Ok(false) }
+        } else if first & 0x20 != 0 {
+            local capacity = readInteger(data, at, 5)
+            if capacity.isNone() { return self.cut(data, *at) }
+            if capacity.unwrapOr(0) > self.maxCapacity as u64 {
+                return wrong<bool>(ENCODER_STREAM_ERROR, "table capacity over the announced one")
+            }
+            self.table.setCapacity(capacity.unwrap() as usize)
+            return Result.Ok(true)
+        } else {
+            // duplicate
+            local index = readInteger(data, at, 5)
+            if index.isNone() { return self.cut(data, *at) }
+            local age = index.unwrap()
+            if age >= self.table.count() as u64 { return wrong<bool>(ENCODER_STREAM_ERROR, "no such entry") }
+            local entry = self.table.newest(age as usize)
+            name.append(&entry.name)
+            value.append(&entry.value)
+        }
+        // `name` and `value` are copies: the insert may evict what they were read from
+        if !self.table.add(name.asStr(), value.asStr()) {
+            return wrong<bool>(ENCODER_STREAM_ERROR, "entry larger than the table")
+        }
+        return Result.Ok(true)
+    }
+
+    fn cut(self, data: str, at: usize) -> Result<bool, HttpError> {
+        if data.len - at >= INTEGER_BYTES { return wrong<bool>(ENCODER_STREAM_ERROR, "integer too large") }
+        return Result.Ok(false)
+    }
+
+    // ---- field sections ----
+
+    /// The inserts the section needs before it can be decoded (section 4.5.1.1).
+    fn required(self, section: str) -> Result<u64, HttpError> {
+        local at: usize = 0
+        local encoded = readInteger(section, &at, 8)
+        if encoded.isNone() { return wrong<u64>(DECOMPRESSION_FAILED, "field section without a prefix") }
+        local value = encoded.unwrap()
+        if value == 0 { return Result.Ok(0) }
+        local entries = (self.maxCapacity / 32) as u64
+        local full = 2 * entries
+        if value > full { return wrong<u64>(DECOMPRESSION_FAILED, "invalid insert count") }
+        local most = self.table.inserted + entries
+        local required = most / full * full + value - 1
+        if required > most {
+            if required <= full { return wrong<u64>(DECOMPRESSION_FAILED, "invalid insert count") }
+            required -= full
+        }
+        if required == 0 { return wrong<u64>(DECOMPRESSION_FAILED, "invalid insert count") }
+        return Result.Ok(required)
+    }
+
+    /// Appends the entry with the absolute index `index`, which must be under `limit`.
+    fn dynamic(self, index: u64, limit: u64, name: *String, value: *String, both: bool) -> Result<bool, HttpError> {
+        local dropped = self.table.inserted - self.table.count() as u64
+        if index >= limit || index >= self.table.inserted || index < dropped {
+            return wrong<bool>(DECOMPRESSION_FAILED, "no such entry")
+        }
+        local entry = self.table.newest((self.table.inserted - 1 - index) as usize)
+        name.append(&entry.name)
+        if both { value.append(&entry.value) }
+        return Result.Ok(true)
+    }
+
+    fn fixed(self, index: u64, name: *String, value: *String, both: bool) -> Result<bool, HttpError> {
+        if index >= STATIC_COUNT as u64 { return wrong<bool>(DECOMPRESSION_FAILED, "no such static entry") }
+        name.append(staticName(index as usize))
+        if both { value.append(staticValue(index as usize)) }
+        return Result.Ok(true)
+    }
+
+    /// Appends the fields of a whole section to `into`; `required(section)` inserts must have arrived. A list over `maxList` is
+    /// `HeadTooLarge`, every other error ends the connection.
+    fn decode(self, section: str, into: *Headers) -> Result<bool, HttpError> {
+        local required = self.required(section)?
+        if required > self.table.inserted { return wrong<bool>(DECOMPRESSION_FAILED, "section is still blocked") }
+        local at: usize = 0
+        local prefix = readInteger(section, &at, 8)
+        if at >= section.len { return wrong<bool>(DECOMPRESSION_FAILED, "field section without a prefix") }
+        local below = section[at] & 0x80 != 0
+        local read = readInteger(section, &at, 7)
+        if read.isNone() { return wrong<bool>(DECOMPRESSION_FAILED, "field section without a base") }
+        local delta = read.unwrap()
+        local base: u64 = 0
+        if below {
+            if delta >= required { return wrong<bool>(DECOMPRESSION_FAILED, "negative base") }
+            base = required - delta - 1
+        } else {
+            if delta > 4611686018427387903 { return wrong<bool>(DECOMPRESSION_FAILED, "base too large") }
+            base = required + delta
+        }
+        local weight: usize = 0
+        local name = String()
+        local value = String()
+        while at < section.len {
+            name.clear()
+            value.clear()
+            if weight + 32 > self.maxList { return Result.Err(HttpError.HeadTooLarge) }
+            local room = self.maxList - weight - 32
+            self.line(section, &at, base, required, &name, &value, room)?
+            if name.length() + value.length() > room { return Result.Err(HttpError.HeadTooLarge) }
+            weight += name.length() + value.length() + 32
+            into.add(&name, &value)
+        }
+        return Result.Ok(true)
+    }
+
+    fn line(self, section: str, at: *usize, base: u64, required: u64, name: *String, value: *String, room: usize)
+        -> Result<bool, HttpError> {
+        local first = section[*at]
+        local prefix: u32 = first & 0x80 != 0 ? 6 : first & 0x40 != 0 ? 4 : first & 0x20 != 0 ? 3 : first & 0x10 != 0 ? 4 : 3
+        local literalName = first & 0xe0 == 0x20
+        if literalName {
+            if !self.string(section, at, prefix, name, room, DECOMPRESSION_FAILED)? {
+                return wrong<bool>(DECOMPRESSION_FAILED, "field section ends early")
+            }
+        } else {
+            local read = readInteger(section, at, prefix)
+            if read.isNone() { return wrong<bool>(DECOMPRESSION_FAILED, "field section ends early") }
+            local index = read.unwrap()
+            local indexed = first & 0x80 != 0 || first & 0xf0 == 0x10
+            if first & 0x80 != 0 || first & 0x40 != 0 {
+                local isStatic = first & (first & 0x80 != 0 ? 0x40 : 0x10) as u8 != 0
+                if isStatic {
+                    self.fixed(index, name, value, indexed)?
+                } else {
+                    if index >= base { return wrong<bool>(DECOMPRESSION_FAILED, "no such entry") }
+                    self.dynamic(base - 1 - index, required, name, value, indexed)?
+                }
+            } else {
+                // after the base
+                if index >= required { return wrong<bool>(DECOMPRESSION_FAILED, "no such entry") }
+                self.dynamic(base + index, required, name, value, indexed)?
+            }
+            if indexed { return Result.Ok(true) }
+        }
+        local left = room > name.length() ? room - name.length() : 0
+        if !self.string(section, at, 7, value, left, DECOMPRESSION_FAILED)? {
+            return wrong<bool>(DECOMPRESSION_FAILED, "field section ends early")
+        }
+        return Result.Ok(true)
+    }
+
+    // ---- the decoder stream ----
+
+    /// Tells the peer that the section of `stream`, which needed `required` inserts, was decoded.
+    fn acknowledge(self, stream: u64, required: u64, out: *String) {
+        if required == 0 { return }
+        writeInteger(out, 0x80, 7, stream)
+        if required > self.acknowledged { self.acknowledged = required }
+    }
+
+    /// Tells the peer that `stream` is abandoned and its sections will not be decoded.
+    fn cancel(self, stream: u64, out: *String) {
+        if self.maxCapacity > 0 { writeInteger(out, 0x40, 6, stream) }
+    }
+
+    /// Tells the peer about the inserts it has not heard of.
+    fn confirm(self, out: *String) {
+        if self.table.inserted > self.acknowledged {
+            writeInteger(out, 0, 6, self.table.inserted - self.acknowledged)
+            self.acknowledged = self.table.inserted
+        }
+    }
+}
+
+export class QpackEncoder {
+    huffman: Huffman
+
+    fn init(self) { self.huffman = Huffman() }
+
+    fn string(self, data: str, pattern: u8, prefix: u32, out: *String) {
+        local coded = self.huffman.encodedLength(data)
+        if coded <= data.len {
+            writeInteger(out, pattern | (1 << prefix) as u8, prefix, coded as u64)
+            self.huffman.encode(data, out)
+        } else {
+            writeInteger(out, pattern, prefix, data.len as u64)
+            out.append(data)
+        }
+    }
+
+    /// Starts a field section: it needs no insert, so both parts of the prefix are 0.
+    fn begin(self, out: *String) {
+        out.push(0)
+        out.push(0)
+    }
+
+    /// Appends one field of a section that `begin` started. `name` must be in lower case. A `sensitive` field is sent so that
+    /// no table on the way may keep it.
+    fn field(self, name: str, value: str, sensitive: bool, out: *String) {
+        local named = STATIC_COUNT
+        for i in 0..STATIC_COUNT {
+            if staticName(i) != name { continue }
+            if !sensitive && staticValue(i) == value {
+                writeInteger(out, 0xc0, 6, i as u64)
+                return
+            }
+            if named == STATIC_COUNT { named = i }
+        }
+        local keepOut: u8 = sensitive ? 0x20 : 0        // the N bit of a name reference
+        if named < STATIC_COUNT {
+            writeInteger(out, 0x50 | keepOut, 4, named as u64)
+        } else {
+            self.string(name, 0x20 | (keepOut >> 1), 3, out)
+        }
+        self.string(value, 0, 7, out)
+    }
+}
+
+/// What arrives on the peer's decoder stream. This end's encoder inserts nothing and refers to nothing, so only a stream
+/// cancellation can be right. Gives the number of bytes taken.
+export fn checkDecoderStream(data: str) -> Result<usize, HttpError> {
+    local done: usize = 0
+    while done < data.len {
+        if data[done] & 0xc0 != 0x40 { return wrong<usize>(DECODER_STREAM_ERROR, "acknowledgment of nothing") }
+        local at = done
+        if readInteger(data, &at, 6).isNone() {
+            if data.len - done >= INTEGER_BYTES { return wrong<usize>(DECODER_STREAM_ERROR, "integer too large") }
+            break
+        }
+        done = at
+    }
+    return Result.Ok(done)
+}
+
+#if test
+from "../../error" import describe
+from "../../fields" import isSensitive
+
+/// The bytes written in `text` as hex digits, spaces ignored.
+fn hex(text: str) -> String {
+    local out = String()
+    local high = 0
+    local half = false
+    for c in text {
+        if c == b' ' { continue }
+        local v = c <= b'9' ? (c - b'0') as i32 : (c - b'a' + 10) as i32
+        if half {
+            out.push((high * 16 + v) as u8)
+        } else {
+            high = v
+        }
+        half = !half
+    }
+    return out
+}
+
+/// The fields of a section as "name: value" joined by "|", or the error.
+fn decoded(decoder: *QpackDecoder, section: String) -> String {
+    local headers = Headers()
+    local result = decoder.decode(section.asStr(), &headers)
+    switch result {
+        case Result.Err(e) { return describe(&e) }
+        case Result.Ok(_) {
+            local out = String()
+            for field in headers.items {
+                if out.length() > 0 { out.push(b'|') }
+                out.append(&field.name)
+                out.append(": ")
+                out.append(&field.value)
+            }
+            return out
+        }
+    }
+}
+
+fn feed(decoder: *QpackDecoder, text: str) -> String {
+    local data = hex(text)
+    local result = decoder.instructions(data.asStr())
+    switch result {
+        case Result.Err(e) { return describe(&e) }
+        case Result.Ok(n) { return n == data.length() ? String("ok") : String("cut") }
+    }
+}
+
+fn same(a: *String, text: str) -> bool {
+    local b = hex(text)
+    return a.equals(&b)
+}
+
+@test fn theExchangesOfAppendixB() {
+    local decoder = QpackDecoder(220, 65536)
+    local out = String()
+    // B.1
+    assert!(decoded(&decoder, hex("0000 510b 2f69 6e64 6578 2e68 746d 6c")).equals(":path: /index.html"))
+    // B.2
+    assert!(feed(&decoder, "3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d c10c 2f73 616d 706c 652f 7061 7468").equals("ok"))
+    assert!(decoder.table.size == 106)
+    local section = hex("0381 1011")
+    assert!(decoder.required(section.asStr()).unwrap() == 2)
+    assert!(decoded(&decoder, section).equals(":authority: www.example.com|:path: /sample/path"))
+    decoder.acknowledge(4, 2, &out)
+    assert!(same(&out, "84"))
+    // B.3
+    assert!(feed(&decoder, "4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565").equals("ok"))
+    out.clear()
+    decoder.confirm(&out)
+    assert!(same(&out, "01") && decoder.table.size == 160)
+    // B.4
+    local later = hex("0500 80c1 81")
+    assert!(decoder.required(later.asStr()).unwrap() == 4)
+    assert!(feed(&decoder, "02").equals("ok") && decoder.table.size == 217)
+    assert!(decoded(&decoder, later).equals(":authority: www.example.com|:path: /|custom-key: custom-value"))
+    out.clear()
+    decoder.cancel(8, &out)
+    assert!(same(&out, "48"))
+    // B.5
+    assert!(feed(&decoder, "810d 6375 7374 6f6d 2d76 616c 7565 32").equals("ok"))
+    assert!(decoder.table.size == 215 && decoder.table.newest(0).value.equals("custom-value2"))
+}
+
+@test fn whatTheEncoderWritesReadsBack() {
+    local encoder = QpackEncoder()
+    local section = String()
+    encoder.begin(&section)
+    encoder.field(":method", "GET", false, &section)
+    encoder.field(":path", "/index.html", false, &section)
+    encoder.field("x-custom", "value", false, &section)
+    encoder.field("authorization", "secret", isSensitive("authorization"), &section)
+    encoder.field("x-secret", "s", true, &section)
+    local decoder = QpackDecoder(0, 65536)
+    assert!(decoded(&decoder, section).equals(
+        ":method: GET|:path: /index.html|x-custom: value|authorization: secret|x-secret: s"))
+}
+
+@test fn aCutInstructionWaitsForTheRest() {
+    local decoder = QpackDecoder(220, 65536)
+    local data = hex("3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d")
+    for n in 0..data.length() {
+        local partial = QpackDecoder(220, 65536)
+        local taken = partial.instructions(data.asStr()[0..n]).unwrap()
+        assert!(taken == 0 || taken == 3)
+    }
+    assert!(decoder.instructions(data.asStr()).unwrap() == data.length())
+}
+
+@test fn brokenInstructionsAreRefused() {
+    local decoder = QpackDecoder(100, 65536)
+    assert!(feed(&decoder, "3f46").equals("protocol error 513: table capacity over the announced one"))
+    assert!(feed(&decoder, "3f45 00").equals("protocol error 513: no such entry"))
+    assert!(feed(&decoder, "ff40 00").equals("protocol error 513: no such static entry"))
+    assert!(feed(&decoder, "41 61 7f ff ff 7f").equals("protocol error 513: string too long"))
+    assert!(!feed(&decoder, "3fffffffffffffffffffffff").equals("ok"))
+}
+
+@test fn brokenSectionsAreRefused() {
+    local decoder = QpackDecoder(100, 100)
+    for text in ["", "00", "0080", "0000 80", "0000 ff 40", "0000 10", "0000 2161", "0000 5101", "0700", "0200 80",
+        "0000 ffffffffffffffffffffffff"] {
+        local headers = Headers()
+        local section = hex(*text)
+        assert!(decoder.decode(section.asStr(), &headers).isErr())
+    }
+    // one small static entry, many times over
+    local bomb = hex("0000")
+    for i in 0..50 { bomb.push(0xd1) }
+    assert!(decoded(&decoder, bomb).equals("the head of the message is too large"))
+}
+
+@test fn theDecoderStreamTakesCancellationsOnly() {
+    local cancel = hex("48")
+    assert!(checkDecoderStream(cancel.asStr()).unwrap() == 1)
+    for text in ["84", "01", "00"] {
+        local data = hex(*text)
+        assert!(checkDecoderStream(data.asStr()).isErr())
+    }
+}
+#endif

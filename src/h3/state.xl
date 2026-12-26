@@ -1,0 +1,111 @@
+// What an HTTP/3 connection keeps of one QUIC stream, and what it tells its caller.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "../headers" import Headers
+from "../message" import Request, Response
+
+/// What happened on a connection. The first number is the stream.
+export enum H3Event {
+    /// A server has a request: `takeRequest`.
+    Request(u64)
+    /// A client has the final response: `takeResponse`.
+    Response(u64)
+    /// A client got a 1xx response with this status.
+    Informational(u64, u16)
+    /// Body bytes may wait for `read`.
+    Body(u64)
+    /// Trailer fields wait for `trailers`.
+    Trailers(u64)
+    /// The peer's side of the stream is complete.
+    End(u64)
+    /// The stream is over before its end, with this error code. `H3_REQUEST_REJECTED` means nothing was done with it.
+    Reset(u64, u64)
+    /// The peer takes no new requests; streams from this number on were not handled.
+    GoAway(u64)
+}
+
+/// What a QUIC stream is for.
+export enum StreamRole: u8 {
+    Untyped             // one way, from the peer, its type not read yet
+    Control             // the peer's
+    Encoder             // the peer's QPACK encoder
+    Decoder             // the peer's QPACK decoder
+    Discarded           // of a type this end does not know
+    Outgoing            // this end's control or decoder stream
+    Request
+}
+
+export class H3Stream {
+    id: u64
+    role: StreamRole
+    input: String               // bytes read from QUIC and not yet parsed, from `at` on
+    at: usize
+    finished: bool              // QUIC said the stream ends after the bytes read
+    dataLeft: u64               // of the DATA frame under way
+    announced: bool             // a `Body` event is out for them
+    skipLeft: u64               // of a frame that is ignored
+    blocked: bool               // its head waits for QPACK inserts
+    total: u64                  // body bytes announced
+    length: Option<u64>         // `content-length` of the peer
+    headReceived: bool          // the request, or the final response
+    trailersReceived: bool
+    remoteClosed: bool          // the peer's side was complete
+    out: String                 // bytes QUIC did not take yet, from `sent` on
+    sent: usize
+    finQueued: bool             // the end of the stream follows them
+    localClosed: bool           // and was taken
+    trailersIn: Vec<Headers>    // none or one
+    requests: Vec<Request>      // none or one, until taken
+    responses: Vec<Response>    // none or one, until taken
+    headSent: bool              // the final response, or the request
+    headRequest: bool           // the request was HEAD
+    tunnel: bool                // CONNECT
+    noBody: bool                // the response under way carries none
+    quiet: bool                 // read through a tunnel: no `Body` or `End` events
+    interim: u32                // 1xx responses received
+    urgency: u8                 // RFC 9218: 0 first, 7 last
+    incremental: bool
+
+    fn init(self, id: u64, role: StreamRole) {
+        self.id = id
+        self.role = role
+        self.input = String()
+        self.at = 0
+        self.finished = false
+        self.dataLeft = 0
+        self.announced = false
+        self.skipLeft = 0
+        self.blocked = false
+        self.total = 0
+        self.length = Option.None
+        self.headReceived = false
+        self.trailersReceived = false
+        self.remoteClosed = false
+        self.out = String()
+        self.sent = 0
+        self.finQueued = false
+        self.localClosed = false
+        self.trailersIn = Vec<Headers>()
+        self.requests = Vec<Request>()
+        self.responses = Vec<Response>()
+        self.headSent = false
+        self.headRequest = false
+        self.tunnel = false
+        self.noBody = false
+        self.quiet = false
+        self.interim = 0
+        self.urgency = 3
+        self.incremental = false
+    }
+
+    fn buffered(self) -> usize { return self.input.length() - self.at }
+
+    fn queued(self) -> usize { return self.out.length() - self.sent }
+
+    /// Closed both ways, with nothing left for the caller to take.
+    fn spent(self) -> bool {
+        return self.remoteClosed && self.localClosed && self.requests.isEmpty() && self.responses.isEmpty() &&
+            self.trailersIn.isEmpty()
+    }
+}

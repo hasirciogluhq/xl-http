@@ -49,9 +49,34 @@ These runs are done by hand, not in CI.
 | 5.3 priority of RFC 7540 | not done, deprecated | |
 | 6.8 GOAWAY and graceful shutdown | done | `shutdownLetsTheStreamsUnderWayFinish`, `streamsTheServerDidNotTakeAreReported` (h2/connection) |
 | 8.1 messages, trailers, interim responses, early response | done; a client does not wait for `100 Continue` | `interimTrailersAndHead`, `anEarlyAnswerSurvivesTheReset` (h2/connection) |
-| 8.2 and 8.3 fields and pseudo-fields | done | `aMalformedRequestIsRefused`, `aResponseHasOneStatus` (h2/fields) |
+| 8.2 and 8.3 fields and pseudo-fields | done | `aMalformedRequestIsRefused`, `aResponseHasOneStatus` (fields) |
 | 8.4 server push | disabled and refused | `pushIsRefused` (h2/connection) |
-| 8.5 CONNECT | done | `aMalformedRequestIsRefused` (h2/fields) |
+| 8.5 CONNECT | done | `aMalformedRequestIsRefused` (fields) |
+
+## RFC 9114, HTTP/3
+
+Tested against an in-memory fake of QUIC only. No run against another implementation was possible: xl-http has no QUIC.
+
+| Section | Status | Test (file in `src`) |
+| --- | --- | --- |
+| 3 connection setup | ALPN `h3` and QUIC are the caller's | |
+| 4.1 messages, trailers, interim responses, early response | done | `aRequestAndAResponseWithBodies`, `interimTrailersAndHead`, `anEarlyAnswerStopsTheUpload` (h3/connection) |
+| 4.2 and 4.3 fields and pseudo-fields | done | `aMalformedRequestIsRefused` (fields) |
+| 4.4 CONNECT | done | `aMalformedRequestIsRefused` (fields) |
+| 4.6 server push | not done: never allowed, a push is an error | `requestStreamsTakeOnlyTheirFrames`, `eachCriticalStreamComesOnce` (h3/connection) |
+| 5.2 GOAWAY | done; one GOAWAY with the next request number | `shutdownRejectsWhatComesLater` (h3/connection) |
+| 6 streams | done | `eachCriticalStreamComesOnce`, `anUnknownStreamTypeIsDropped` (h3/connection) |
+| 7 frames and settings | done; this end sends no reserved (grease) frames or settings | `theControlStreamStartsWithSettingsAndStaysOpen`, `badSettingsAreRefused`, `requestStreamsTakeOnlyTheirFrames` (h3/connection) |
+| 8 error codes | done for the errors in `docs/security.md` | |
+| 0-RTT | not done | |
+
+## RFC 9204, QPACK
+
+| Section | Status | Test (file in `src`) |
+| --- | --- | --- |
+| 3 static and dynamic tables | done | `theStaticTableOfQpackHasItsEnds` (h3/qpack/table), `theExchangesOfAppendixB` (h3/qpack/codec) |
+| 4 decoder: instructions, field sections, blocked streams | done, with the exchanges of appendix B | `theExchangesOfAppendixB`, `aCutInstructionWaitsForTheRest` (h3/qpack/codec), `aHeadWaitsForItsQpackInserts` (h3/connection) |
+| 4 encoder | partial: static table, literals and Huffman coding only; nothing is inserted | `whatTheEncoderWritesReadsBack` (h3/qpack/codec) |
 
 ## RFC 7541, HPACK
 
@@ -66,5 +91,5 @@ These runs are done by hand, not in CI.
 | --- | --- |
 | RFC 9111 caching | partial: `Cache-Control` is read (`directivesAreReadWithoutCase`, semantics/cache); no cache, `Age` or freshness |
 | RFC 8441 extended CONNECT | done: `anExtendedConnectGivesAStreamEachWay`, `anExtendedConnectNeedsTheSetting` (h2) |
-| RFC 9218 priorities | partial: the `priority` field and `PRIORITY_UPDATE` order what a server sends (`theUrgencyOfAStreamCanBeChanged`, h2/connection) |
-| RFC 9114 HTTP/3, RFC 9204 QPACK, RFC 9220 | not done |
+| RFC 9218 priorities | partial: in HTTP/2 the `priority` field and `PRIORITY_UPDATE` order what a server sends (`theUrgencyOfAStreamCanBeChanged`, h2/connection); in HTTP/3 they are given to the caller (`theUrgencyOfARequestCanBeChanged`, h3/connection) |
+| RFC 9220 extended CONNECT | done: `anExtendedConnectGivesAStreamEachWay` (h3/connection) |

@@ -1,0 +1,1687 @@
+// An HTTP/3 connection, client or server, over a QUIC connection of the caller (RFC 9114). One thread drives it: `next` takes
+// QUIC events and gives HTTP events, the other calls send. Body bytes stay in QUIC until `read`, so its flow control holds a
+// peer back.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/str/fmtspec" import format
+from "std/testing/assert" import assert
+from "../error" import HttpError, refused, describe
+from "../headers" import Headers
+from "../method" import Method, methodText
+from "../message" import Request, Response, Version
+from "../fields" import requestHead, responseHead, trailerFields, requestFields, responseFields, addFields, isSensitive
+from "frame"
+    import DATA, HEADERS, CANCEL_PUSH, SETTINGS, PUSH_PROMISE, GOAWAY, MAX_PUSH_ID, PRIORITY_UPDATE, CONTROL_STREAM,
+    PUSH_STREAM, ENCODER_STREAM, DECODER_STREAM, QPACK_MAX_TABLE_CAPACITY, MAX_FIELD_SECTION_SIZE, QPACK_BLOCKED_STREAMS,
+    ENABLE_CONNECT_PROTOCOL, H3_NO_ERROR, H3_STREAM_CREATION_ERROR, H3_CLOSED_CRITICAL_STREAM, H3_FRAME_UNEXPECTED,
+    H3_FRAME_ERROR, H3_EXCESSIVE_LOAD, H3_ID_ERROR, H3_SETTINGS_ERROR, H3_MISSING_SETTINGS, H3_REQUEST_REJECTED,
+    H3_REQUEST_CANCELLED, H3_REQUEST_INCOMPLETE, H3_MESSAGE_ERROR, LARGEST_NUMBER, writeNumber, readNumber, writeFrame,
+    writeSetting, isHttp2Frame, isHttp2Setting
+from "quic" import QuicConnection, QuicEvent, QuicRead
+from "qpack/codec" import QpackDecoder, QpackEncoder, checkDecoderStream, ENCODER_STREAM_ERROR, DECOMPRESSION_FAILED
+from "state" import H3Stream, H3Event, StreamRole
+
+const PIECE: usize = 4096               // read from QUIC at once while looking for frame headers
+const MAX_CONTROL_FRAME: u64 = 16384
+const MAX_INTERIM: u32 = 16
+const DONE_MEMORY: usize = 1024         // numbers of finished streams that are remembered
+
+export enum Http3Role: u8 {
+    Client
+    Server
+}
+
+/// What this end allows. Set before the first call.
+export struct Http3Limits {
+    maxStreams: usize           // requests open at once; QUIC's own limit comes first
+    maxHeaderList: usize
+    maxBody: u64                // of one stream
+    maxQueued: usize            // of `send` not yet taken by QUIC, all streams together
+    maxResets: u32              // requests that end in a reset before the connection does
+    maxIdleFrames: u32          // frames in a row that carry nothing
+    qpackCapacity: usize        // of the table the peer may build here; 0 for none
+    blockedStreams: usize       // whose head may wait for that table
+    connectProtocol: bool       // a server takes extended CONNECT
+}
+
+fn io<T>(code: i32) -> Result<T, HttpError> { return Result.Err(HttpError.Io(code)) }
+
+fn failure<T>(code: u64, what: str) -> Result<T, HttpError> {
+    return Result.Err(HttpError.Protocol(code, String(what)))
+}
+
+export class Http3Connection {
+    limits: Http3Limits
+    role: Http3Role
+    quic: QuicConnection
+    encoder: QpackEncoder
+    decoder: QpackDecoder
+    streams: Vec<H3Stream>
+    events: Vec<H3Event>
+    eventsRead: usize
+    done: Vec<u64>              // streams that are over: what still comes for them is ignored
+    cutShort: Vec<u64>          // of those, the ones that ended before their message did
+    started: bool
+    dead: bool
+    control: u64                // this end's control stream
+    instructions: u64           // this end's QPACK decoder stream, when there is one
+    settingsSeen: bool
+    peerControl: bool
+    peerEncoder: bool
+    peerDecoder: bool
+    peerHeaderList: u64
+    peerConnectProtocol: bool
+    goAwayReceived: Option<u64>
+    goAwaySent: Option<u64>
+    nextRequest: u64            // a server: the number after the highest request seen
+    maxPushId: Option<u64>
+    resets: u32
+    idleFrames: u32
+    closedWith: Option<u64>
+
+    /// A connection over `quic`, which it borrows: it must outlive this. The caller settled ALPN "h3".
+    fn init(self, quic: QuicConnection, role: Http3Role) {
+        self.limits = Http3Limits {
+            maxStreams: 100,
+            maxHeaderList: 65536,
+            maxBody: role == Http3Role.Server ? 1048576 : 18446744073709551615,
+            maxQueued: 1048576,
+            maxResets: 200,
+            maxIdleFrames: 1000,
+            qpackCapacity: 4096,
+            blockedStreams: 16,
+            connectProtocol: false,
+        }
+        self.role = role
+        self.quic = quic
+        self.encoder = QpackEncoder()
+        self.decoder = QpackDecoder(4096, 65536)
+        self.streams = Vec<H3Stream>()
+        self.events = Vec<H3Event>()
+        self.eventsRead = 0
+        self.done = Vec<u64>()
+        self.cutShort = Vec<u64>()
+        self.started = false
+        self.dead = false
+        self.control = 0
+        self.instructions = 0
+        self.settingsSeen = false
+        self.peerControl = false
+        self.peerEncoder = false
+        self.peerDecoder = false
+        self.peerHeaderList = LARGEST_NUMBER
+        self.peerConnectProtocol = false
+        self.goAwayReceived = Option.None
+        self.goAwaySent = Option.None
+        self.nextRequest = 0
+        self.maxPushId = Option.None
+        self.resets = 0
+        self.idleFrames = 0
+        self.closedWith = Option.None
+    }
+
+    // ---- streams and output ----
+
+    fn indexOf(self, id: u64) -> Option<usize> {
+        for i in 0..self.streams.length() {
+            if self.streams.get(i).id == id { return Option.Some(i) }
+        }
+        return Option.None
+    }
+
+    fn requests(self) -> usize {
+        local n: usize = 0
+        for i in 0..self.streams.length() {
+            if self.streams.get(i).role == StreamRole.Request { n++ }
+        }
+        return n
+    }
+
+    /// Takes a stream out of the table and remembers its number.
+    fn drop_(self, index: usize) {
+        local stream = self.streams.remove(index)
+        if self.done.length() == DONE_MEMORY { local oldest = self.done.remove(0) }
+        self.done.push(stream.id)
+        if stream.role == StreamRole.Request && !stream.remoteClosed {
+            if self.cutShort.length() == DONE_MEMORY { local first = self.cutShort.remove(0) }
+            self.cutShort.push(stream.id)
+        }
+    }
+
+    fn release(self, id: u64) {
+        local at = self.indexOf(id)
+        if at.isNone() { return }
+        local index = at.unwrap()
+        if !self.streams.get(index).spent() { return }
+        self.drop_(index)
+        if self.resets > 0 { self.resets-- }
+    }
+
+    /// Hands QUIC what waits on a stream, as far as it takes it.
+    fn flush(self, index: usize) -> Result<bool, HttpError> {
+        local stream = self.streams.get(index)
+        while !stream.localClosed && (stream.queued() > 0 || stream.finQueued) {
+            local rest = stream.out.asStr()[stream.sent..stream.out.length()]
+            local wrote = self.quic.write(stream.id, rest, stream.finQueued)
+            if wrote.isErr() { return io<bool>(wrote.unwrapErr()) }
+            local n = wrote.unwrap()
+            stream.sent += n
+            if stream.queued() == 0 {
+                stream.out.clear()
+                stream.sent = 0
+                if stream.finQueued { stream.localClosed = true }
+                break
+            }
+            if n == 0 { break }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Opens this end's control stream with its SETTINGS, and the QPACK decoder stream.
+    fn start(self) -> Result<bool, HttpError> {
+        if self.started { return Result.Ok(true) }
+        local opened = self.quic.open(false)
+        if opened.isErr() { return io<bool>(opened.unwrapErr()) }
+        self.control = opened.unwrap()
+        self.started = true
+        local settings = String()
+        writeSetting(&settings, QPACK_MAX_TABLE_CAPACITY, self.limits.qpackCapacity as u64)
+        writeSetting(&settings, MAX_FIELD_SECTION_SIZE, self.limits.maxHeaderList as u64)
+        writeSetting(&settings, QPACK_BLOCKED_STREAMS, self.limits.blockedStreams as u64)
+        if self.role == Http3Role.Server && self.limits.connectProtocol { writeSetting(&settings, ENABLE_CONNECT_PROTOCOL, 1) }
+        self.decoder.maxCapacity = self.limits.qpackCapacity
+        self.decoder.maxList = self.limits.maxHeaderList
+        local stream = H3Stream(self.control, StreamRole.Outgoing)
+        writeNumber(&stream.out, CONTROL_STREAM)
+        writeFrame(&stream.out, SETTINGS, settings.asStr())
+        self.streams.push(stream)
+        self.flush(self.streams.length() - 1)?
+        if self.limits.qpackCapacity > 0 {
+            local second = self.quic.open(false)
+            if second.isErr() { return io<bool>(second.unwrapErr()) }
+            self.instructions = second.unwrap()
+            local back = H3Stream(self.instructions, StreamRole.Outgoing)
+            writeNumber(&back.out, DECODER_STREAM)
+            self.streams.push(back)
+            self.flush(self.streams.length() - 1)?
+        }
+        return Result.Ok(true)
+    }
+
+    /// Appends bytes to one of this end's own streams.
+    fn tell(self, id: u64, data: str) -> Result<bool, HttpError> {
+        if data.len == 0 { return Result.Ok(true) }
+        local at = self.indexOf(id)
+        if at.isNone() { return Result.Ok(false) }
+        local index = at.unwrap()
+        self.streams.get(index).out.append(data)
+        return self.flush(index)
+    }
+
+    fn countReset(self) -> Result<bool, HttpError> {
+        self.resets++
+        if self.resets > self.limits.maxResets { return failure<bool>(H3_EXCESSIVE_LOAD, "too many reset streams") }
+        return Result.Ok(true)
+    }
+
+    /// Gives up both directions of a request stream and tells the peer's encoder.
+    fn abort(self, id: u64, code: u64) -> Result<bool, HttpError> {
+        local reset = self.quic.reset(id, code)
+        if reset.isErr() { return io<bool>(reset.unwrapErr()) }
+        local stopped = self.quic.stopSending(id, code)
+        if stopped.isErr() { return io<bool>(stopped.unwrapErr()) }
+        local note = String()
+        self.decoder.cancel(id, &note)
+        self.tell(self.instructions, note.asStr())?
+        return Result.Ok(true)
+    }
+
+    /// Ends a stream for an error of the peer, and tells the caller when it knew the stream.
+    fn streamError(self, id: u64, code: u64) -> Result<bool, HttpError> {
+        self.abort(id, code)?
+        local at = self.indexOf(id)
+        if at.isSome() {
+            local index = at.unwrap()
+            self.tellReset(self.streams.get(index), code)
+            self.drop_(index)
+        }
+        return self.countReset()
+    }
+
+    /// Ends the connection for an error of the peer.
+    fn fail(self, error: HttpError) -> HttpError {
+        switch error {
+            case HttpError.Protocol(code, what) {
+                if !self.dead {
+                    local ignored = self.quic.close(code, what.asStr())
+                    self.dead = true
+                }
+                return HttpError.Protocol(code, what.clone())
+            }
+            default { return error }
+        }
+    }
+
+    // ---- input ----
+
+    /// The next thing that happened. None when the connection was closed without an error.
+    fn next(self) -> Result<Option<H3Event>, HttpError> {
+        while self.eventsRead == self.events.length() {
+            self.events.clear()
+            self.eventsRead = 0
+            if self.dead { return self.ended() }
+            self.start()?
+            local got = self.quic.next()
+            if got.isErr() { return io<Option<H3Event>>(got.unwrapErr()) }
+            local event = got.unwrap()
+            if event.isNone() {
+                self.dead = true
+                return self.ended()
+            }
+            local handled = self.handle(event.unwrap())
+            if handled.isErr() { return Result.Err(self.fail(handled.unwrapErr())) }
+        }
+        local event = *self.events.get(self.eventsRead)
+        self.eventsRead++
+        return Result.Ok(Option.Some(event))
+    }
+
+    fn ended(self) -> Result<Option<H3Event>, HttpError> {
+        local code = self.closedWith.unwrapOr(H3_NO_ERROR)
+        if code != H3_NO_ERROR {
+            return Result.Err(HttpError.Protocol(code, String("the peer closed the connection")))
+        }
+        return Result.Ok(Option.None)
+    }
+
+    fn handle(self, event: QuicEvent) -> Result<bool, HttpError> {
+        switch event {
+            case QuicEvent.Readable(id) { return self.onReadable(id) }
+            case QuicEvent.Writable(id) {
+                local at = self.indexOf(id)
+                if at.isNone() { return Result.Ok(true) }
+                self.flush(at.unwrap())?
+                self.finishResponse(id)?
+                return Result.Ok(true)
+            }
+            case QuicEvent.Reset(id, code) { return self.onReset(id, code) }
+            case QuicEvent.Stopped(id, code) { return self.onStopped(id, code) }
+            case QuicEvent.Closed(code) {
+                self.closedWith = Option.Some(code)
+                self.dead = true
+                return Result.Ok(true)
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    fn onReadable(self, id: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        if at.isNone() {
+            if self.done.contains(&id) { return Result.Ok(true) }
+            local oneWay = id & 2 != 0
+            if oneWay {
+                self.streams.push(H3Stream(id, StreamRole.Untyped))
+            } else {
+                if id & 1 != 0 {
+                    return failure<bool>(H3_STREAM_CREATION_ERROR, "a server opens no request stream")
+                }
+                if self.role == Http3Role.Client { return Result.Ok(true) }
+                if self.goAwaySent.isSome() && id >= self.goAwaySent.unwrapOr(0) ||
+                    self.requests() >= self.limits.maxStreams {
+                    self.abort(id, H3_REQUEST_REJECTED)?
+                    self.done.push(id)
+                    return self.countReset()
+                }
+                if id + 4 > self.nextRequest { self.nextRequest = id + 4 }
+                self.streams.push(H3Stream(id, StreamRole.Request))
+            }
+        }
+        return self.advance(id)
+    }
+
+    fn onReset(self, id: u64, code: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        if at.isNone() {
+            if self.done.contains(&id) || self.role == Http3Role.Client || id & 3 != 0 { return Result.Ok(true) }
+            self.done.push(id)          // reset before anything of it was seen
+            return self.countReset()
+        }
+        local index = at.unwrap()
+        local stream = self.streams.get(index)
+        switch stream.role {
+            case StreamRole.Control, StreamRole.Encoder, StreamRole.Decoder {
+                return failure<bool>(H3_CLOSED_CRITICAL_STREAM, "a critical stream was reset")
+            }
+            case StreamRole.Untyped, StreamRole.Discarded, StreamRole.Outgoing { self.drop_(index) }
+            case StreamRole.Request {
+                if stream.remoteClosed { return Result.Ok(true) }
+                local reset = self.quic.reset(id, H3_REQUEST_CANCELLED)
+                if reset.isErr() { return io<bool>(reset.unwrapErr()) }
+                local note = String()
+                self.decoder.cancel(id, &note)
+                self.tell(self.instructions, note.asStr())?
+                self.tellReset(stream, code)
+                self.drop_(index)
+                if self.role == Http3Role.Server { return self.countReset() }
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    /// A `Reset` event, unless the caller never heard of the stream.
+    fn tellReset(self, stream: *H3Stream, code: u64) {
+        if self.role == Http3Role.Client || stream.headReceived { self.events.push(H3Event.Reset(stream.id, code)) }
+    }
+
+    fn onStopped(self, id: u64, code: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Result.Ok(true) }
+        local index = at.unwrap()
+        local stream = self.streams.get(index)
+        if stream.role == StreamRole.Outgoing {
+            return failure<bool>(H3_CLOSED_CRITICAL_STREAM, "the peer stopped a critical stream")
+        }
+        local reset = self.quic.reset(id, code)
+        if reset.isErr() { return io<bool>(reset.unwrapErr()) }
+        stream.out.clear()
+        stream.sent = 0
+        stream.finQueued = true
+        stream.localClosed = true
+        // "no error" asks only for the rest of a request to stop: the response goes on (section 4.1.1)
+        if code != H3_NO_ERROR && !stream.remoteClosed {
+            self.tellReset(stream, code)
+            local stopped = self.quic.stopSending(id, code)
+            if stopped.isErr() { return io<bool>(stopped.unwrapErr()) }
+            self.drop_(index)
+            if self.role == Http3Role.Server { return self.countReset() }
+            return Result.Ok(true)
+        }
+        self.release(id)
+        return Result.Ok(true)
+    }
+
+    /// Reads at most `most` more bytes of a stream into its buffer and gives the count.
+    fn fill(self, stream: *H3Stream, most: usize) -> Result<usize, HttpError> {
+        if stream.finished { return Result.Ok(0) }
+        if stream.at == stream.input.length() {
+            stream.input.clear()
+            stream.at = 0
+        } else if stream.at >= PIECE {
+            stream.input = String(stream.input.asStr()[stream.at..stream.input.length()])
+            stream.at = 0
+        }
+        local got = self.quic.read(stream.id, &stream.input, most)
+        if got.isErr() { return io<usize>(got.unwrapErr()) }
+        local read = got.unwrap()
+        if read.fin { stream.finished = true }
+        return Result.Ok(read.count)
+    }
+
+    /// Reads everything QUIC has for a stream of the peer's control or QPACK.
+    fn drain(self, stream: *H3Stream) -> Result<bool, HttpError> {
+        while self.fill(stream, PIECE)? > 0 {
+            if stream.buffered() > MAX_CONTROL_FRAME as usize * 2 { break }
+        }
+        return Result.Ok(true)
+    }
+
+    fn advance(self, id: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Result.Ok(true) }
+        local index = at.unwrap()
+        local stream = self.streams.get(index)
+        switch stream.role {
+            case StreamRole.Untyped { return self.onType(index) }
+            case StreamRole.Control { return self.onControl(id) }
+            case StreamRole.Encoder { return self.onEncoder(id) }
+            case StreamRole.Decoder {
+                self.drain(stream)?
+                local taken = checkDecoderStream(stream.input.asStr()[stream.at..stream.input.length()])?
+                stream.at += taken
+                if stream.finished { return failure<bool>(H3_CLOSED_CRITICAL_STREAM, "the decoder stream ended") }
+            }
+            case StreamRole.Discarded, StreamRole.Outgoing { }
+            case StreamRole.Request { return self.parse(id) }
+        }
+        return Result.Ok(true)
+    }
+
+    fn onType(self, index: usize) -> Result<bool, HttpError> {
+        local stream = self.streams.get(index)
+        local id = stream.id
+        self.fill(stream, PIECE)?
+        local at = stream.at
+        local read = readNumber(stream.input.asStr(), &at)
+        if read.isNone() {
+            if stream.finished { self.drop_(index) }
+            return Result.Ok(true)
+        }
+        stream.at = at
+        local kind = read.unwrap()
+        if kind == CONTROL_STREAM {
+            if self.peerControl { return failure<bool>(H3_STREAM_CREATION_ERROR, "a second control stream") }
+            self.peerControl = true
+            stream.role = StreamRole.Control
+        } else if kind == ENCODER_STREAM {
+            if self.peerEncoder { return failure<bool>(H3_STREAM_CREATION_ERROR, "a second encoder stream") }
+            self.peerEncoder = true
+            stream.role = StreamRole.Encoder
+        } else if kind == DECODER_STREAM {
+            if self.peerDecoder { return failure<bool>(H3_STREAM_CREATION_ERROR, "a second decoder stream") }
+            self.peerDecoder = true
+            stream.role = StreamRole.Decoder
+        } else if kind == PUSH_STREAM {
+            if self.role == Http3Role.Server { return failure<bool>(H3_STREAM_CREATION_ERROR, "a client cannot push") }
+            return failure<bool>(H3_ID_ERROR, "push was not allowed")
+        } else {
+            stream.role = StreamRole.Discarded
+            local stopped = self.quic.stopSending(id, H3_STREAM_CREATION_ERROR)
+            if stopped.isErr() { return io<bool>(stopped.unwrapErr()) }
+            return self.idle()
+        }
+        return self.advance(id)
+    }
+
+    fn idle(self) -> Result<bool, HttpError> {
+        self.idleFrames++
+        if self.idleFrames > self.limits.maxIdleFrames {
+            return failure<bool>(H3_EXCESSIVE_LOAD, "too many empty or unknown frames")
+        }
+        return Result.Ok(true)
+    }
+
+    /// Drops what there is of a frame that is ignored; false while more of it has to come.
+    fn skip(self, stream: *H3Stream) -> Result<bool, HttpError> {
+        while stream.skipLeft > 0 {
+            if stream.buffered() == 0 && self.fill(stream, PIECE)? == 0 { return Result.Ok(false) }
+            local n = stream.buffered() as u64 < stream.skipLeft ? stream.buffered() : stream.skipLeft as usize
+            stream.at += n
+            stream.skipLeft -= n as u64
+        }
+        return Result.Ok(true)
+    }
+
+    fn onControl(self, id: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        local stream = self.streams.get(at.unwrap())
+        while true {
+            if !self.skip(stream)? { break }
+            local cursor = stream.at
+            local data = stream.input.asStr()
+            local kind = readNumber(data, &cursor)
+            local size = readNumber(data, &cursor)
+            if kind.isNone() || size.isNone() {
+                if self.fill(stream, PIECE)? == 0 { break }
+                continue
+            }
+            local k = kind.unwrap()
+            local n = size.unwrap()
+            if !self.settingsSeen && k != SETTINGS { return failure<bool>(H3_MISSING_SETTINGS, "no SETTINGS first") }
+            local known = k == SETTINGS || k == GOAWAY || k == MAX_PUSH_ID || k == CANCEL_PUSH || k == PRIORITY_UPDATE
+            if k == DATA || k == HEADERS || k == PUSH_PROMISE || isHttp2Frame(k) {
+                return failure<bool>(H3_FRAME_UNEXPECTED, "frame not allowed on the control stream")
+            }
+            if !known {
+                stream.at = cursor
+                stream.skipLeft = n
+                self.idle()?
+                continue
+            }
+            if n > MAX_CONTROL_FRAME { return failure<bool>(H3_EXCESSIVE_LOAD, "control frame too large") }
+            if (stream.input.length() - cursor) as u64 < n {
+                if self.fill(stream, PIECE)? == 0 { break }
+                continue
+            }
+            local payload = String(stream.input.asStr()[cursor..cursor + n as usize])
+            stream.at = cursor + n as usize
+            self.onControlFrame(k, payload.asStr())?
+        }
+        if stream.finished { return failure<bool>(H3_CLOSED_CRITICAL_STREAM, "the control stream ended") }
+        return Result.Ok(true)
+    }
+
+    /// The single integer a payload holds.
+    fn onlyNumber(self, payload: str) -> Result<u64, HttpError> {
+        local at: usize = 0
+        local value = readNumber(payload, &at)
+        if value.isNone() || at != payload.len { return failure<u64>(H3_FRAME_ERROR, "frame size") }
+        return Result.Ok(value.unwrap())
+    }
+
+    fn onControlFrame(self, kind: u64, payload: str) -> Result<bool, HttpError> {
+        if kind == SETTINGS {
+            if self.settingsSeen { return failure<bool>(H3_FRAME_UNEXPECTED, "a second SETTINGS") }
+            self.settingsSeen = true
+            return self.onSettings(payload)
+        }
+        self.idle()?
+        if kind == GOAWAY {
+            local last = self.onlyNumber(payload)?
+            if self.role == Http3Role.Client && last % 4 != 0 {
+                return failure<bool>(H3_ID_ERROR, "GOAWAY with an invalid stream number")
+            }
+            if self.goAwayReceived.isSome() && last > self.goAwayReceived.unwrapOr(0) {
+                return failure<bool>(H3_ID_ERROR, "GOAWAY went up")
+            }
+            self.goAwayReceived = Option.Some(last)
+            self.events.push(H3Event.GoAway(last))
+            if self.role == Http3Role.Client {
+                local i: usize = 0
+                while i < self.streams.length() {
+                    local stream = self.streams.get(i)
+                    local id = stream.id
+                    if stream.role == StreamRole.Request && id >= last {
+                        self.events.push(H3Event.Reset(id, H3_REQUEST_REJECTED))
+                        self.abort(id, H3_REQUEST_CANCELLED)?
+                        self.drop_(i)
+                    } else {
+                        i++
+                    }
+                }
+            }
+        } else if kind == MAX_PUSH_ID {
+            if self.role == Http3Role.Client { return failure<bool>(H3_FRAME_UNEXPECTED, "MAX_PUSH_ID from a server") }
+            local most = self.onlyNumber(payload)?
+            if self.maxPushId.isSome() && most < self.maxPushId.unwrapOr(0) {
+                return failure<bool>(H3_ID_ERROR, "MAX_PUSH_ID went down")
+            }
+            self.maxPushId = Option.Some(most)
+        } else if kind == CANCEL_PUSH {
+            return failure<bool>(H3_ID_ERROR, "there is no push to cancel")
+        } else {
+            return self.onPriority(payload)
+        }
+        return Result.Ok(true)
+    }
+
+    fn onSettings(self, payload: str) -> Result<bool, HttpError> {
+        local at: usize = 0
+        local seen = Vec<u64>()
+        while at < payload.len {
+            local id = readNumber(payload, &at)
+            local value = readNumber(payload, &at)
+            if id.isNone() || value.isNone() { return failure<bool>(H3_FRAME_ERROR, "SETTINGS size") }
+            local key = id.unwrap()
+            local n = value.unwrap()
+            if isHttp2Setting(key) { return failure<bool>(H3_SETTINGS_ERROR, "a setting of HTTP/2") }
+            if seen.contains(&key) { return failure<bool>(H3_SETTINGS_ERROR, "a repeated setting") }
+            if seen.length() == 64 { return failure<bool>(H3_EXCESSIVE_LOAD, "too many settings") }
+            seen.push(key)
+            if key == MAX_FIELD_SECTION_SIZE {
+                self.peerHeaderList = n
+            } else if key == ENABLE_CONNECT_PROTOCOL {
+                if n > 1 { return failure<bool>(H3_SETTINGS_ERROR, "invalid ENABLE_CONNECT_PROTOCOL") }
+                self.peerConnectProtocol = n == 1
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    fn onPriority(self, payload: str) -> Result<bool, HttpError> {
+        if self.role == Http3Role.Client { return failure<bool>(H3_FRAME_UNEXPECTED, "PRIORITY_UPDATE from a server") }
+        local at: usize = 0
+        local read = readNumber(payload, &at)
+        if read.isNone() { return failure<bool>(H3_FRAME_ERROR, "PRIORITY_UPDATE size") }
+        local id = read.unwrap()
+        if id % 4 != 0 { return failure<bool>(H3_ID_ERROR, "PRIORITY_UPDATE of no request stream") }
+        local found = self.indexOf(id)
+        if found.isSome() {
+            local stream = self.streams.get(found.unwrap())
+            readPriority(payload[at..payload.len], &stream.urgency, &stream.incremental)
+        }
+        return Result.Ok(true)
+    }
+
+    fn onEncoder(self, id: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        local stream = self.streams.get(at.unwrap())
+        while true {
+            local n = self.fill(stream, PIECE)?
+            local taken = self.decoder.instructions(stream.input.asStr()[stream.at..stream.input.length()])?
+            stream.at += taken
+            // one instruction holds at most one entry of the table
+            if stream.buffered() > self.limits.qpackCapacity * 4 + 64 {
+                return failure<bool>(ENCODER_STREAM_ERROR, "instruction too long")
+            }
+            if n == 0 { break }
+        }
+        if stream.finished { return failure<bool>(H3_CLOSED_CRITICAL_STREAM, "the encoder stream ended") }
+        // heads that waited for these inserts
+        local waiting = Vec<u64>()
+        for i in 0..self.streams.length() {
+            if self.streams.get(i).blocked { waiting.push(self.streams.get(i).id) }
+        }
+        for i in 0..waiting.length() {
+            local blocked = *waiting.get(i)
+            local found = self.indexOf(blocked)
+            if found.isNone() { continue }
+            self.streams.get(found.unwrap()).blocked = false
+            self.parse(blocked)?
+        }
+        local note = String()
+        self.decoder.confirm(&note)
+        self.tell(self.instructions, note.asStr())?
+        return Result.Ok(true)
+    }
+
+    /// Reads the frames of a request stream up to the next body bytes, a head that has to wait, or the end of what is there.
+    fn parse(self, id: u64) -> Result<bool, HttpError> {
+        while true {
+            local at = self.indexOf(id)
+            if at.isNone() { return Result.Ok(true) }
+            local stream = self.streams.get(at.unwrap())
+            if stream.blocked || stream.remoteClosed { return Result.Ok(true) }
+            if stream.dataLeft > 0 {
+                if !stream.announced {
+                    stream.announced = true
+                    if !stream.quiet { self.events.push(H3Event.Body(id)) }
+                }
+                return Result.Ok(true)
+            }
+            if !self.skip(stream)? { return self.onPause(id) }
+            local cursor = stream.at
+            local kind = readNumber(stream.input.asStr(), &cursor)
+            local size = readNumber(stream.input.asStr(), &cursor)
+            if kind.isNone() || size.isNone() {
+                if self.fill(stream, PIECE)? == 0 { return self.onPause(id) }
+                continue
+            }
+            local k = kind.unwrap()
+            local n = size.unwrap()
+            if k == DATA {
+                if !stream.headReceived || stream.trailersReceived {
+                    return failure<bool>(H3_FRAME_UNEXPECTED, "DATA out of place")
+                }
+                stream.at = cursor
+                if n == 0 {
+                    self.idle()?
+                    continue
+                }
+                self.idleFrames = 0
+                stream.total += n
+                if stream.total > self.limits.maxBody && !stream.tunnel { return self.streamError(id, H3_EXCESSIVE_LOAD) }
+                if stream.length.isSome() && stream.total > stream.length.unwrapOr(0) {
+                    return self.streamError(id, H3_MESSAGE_ERROR)
+                }
+                stream.dataLeft = n
+                stream.announced = false
+            } else if k == HEADERS {
+                if stream.trailersReceived { return failure<bool>(H3_FRAME_UNEXPECTED, "HEADERS after trailers") }
+                if n > self.limits.maxHeaderList as u64 { return self.streamError(id, H3_EXCESSIVE_LOAD) }
+                if (stream.input.length() - cursor) as u64 < n {
+                    if self.fill(stream, PIECE)? == 0 { return self.onPause(id) }
+                    continue
+                }
+                local section = String(stream.input.asStr()[cursor..cursor + n as usize])
+                local required = self.decoder.required(section.asStr())?
+                if required > self.decoder.table.inserted {
+                    local blocked: usize = 0
+                    for i in 0..self.streams.length() {
+                        if self.streams.get(i).blocked { blocked++ }
+                    }
+                    if blocked >= self.limits.blockedStreams {
+                        return failure<bool>(DECOMPRESSION_FAILED, "too many blocked streams")
+                    }
+                    stream.blocked = true
+                    return Result.Ok(true)
+                }
+                stream.at = cursor + n as usize
+                self.idleFrames = 0
+                local fields = Headers()
+                local decoded = self.decoder.decode(section.asStr(), &fields)
+                if decoded.isErr() {
+                    local e = decoded.unwrapErr()
+                    local code: u64 = 0
+                    switch e {
+                        case HttpError.HeadTooLarge { code = H3_EXCESSIVE_LOAD }
+                        default { }
+                    }
+                    if code == 0 { return Result.Err(e) }
+                    return self.streamError(id, code)
+                }
+                local note = String()
+                self.decoder.acknowledge(id, required, &note)
+                self.tell(self.instructions, note.asStr())?
+                self.onFields(id, &fields)?
+            } else if k == PUSH_PROMISE && self.role == Http3Role.Client {
+                return failure<bool>(H3_ID_ERROR, "push was not allowed")
+            } else if k == SETTINGS || k == GOAWAY || k == CANCEL_PUSH || k == MAX_PUSH_ID || k == PUSH_PROMISE ||
+                isHttp2Frame(k) {
+                return failure<bool>(H3_FRAME_UNEXPECTED, "frame not allowed on a request stream")
+            } else {
+                stream.at = cursor
+                stream.skipLeft = n
+                self.idle()?
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    /// QUIC has no more for now. At the end of the stream the message must be whole.
+    fn onPause(self, id: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        local stream = self.streams.get(at.unwrap())
+        if !stream.finished { return Result.Ok(true) }
+        if stream.buffered() > 0 || stream.skipLeft > 0 {
+            return failure<bool>(H3_FRAME_ERROR, "the stream ended inside a frame")
+        }
+        if !stream.headReceived {
+            return self.streamError(id, self.role == Http3Role.Server ? H3_REQUEST_INCOMPLETE : H3_MESSAGE_ERROR)
+        }
+        if stream.length.isSome() && stream.total != stream.length.unwrapOr(0) {
+            return self.streamError(id, H3_MESSAGE_ERROR)
+        }
+        stream.remoteClosed = true
+        if !stream.quiet { self.events.push(H3Event.End(id)) }
+        self.release(id)
+        return Result.Ok(true)
+    }
+
+    fn onFields(self, id: u64, fields: *Headers) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        local stream = self.streams.get(at.unwrap())
+        if stream.headReceived {
+            local trailers = trailerFields(fields)
+            if trailers.isErr() { return self.streamError(id, H3_MESSAGE_ERROR) }
+            stream.trailersReceived = true
+            stream.trailersIn.push(trailers.unwrap())
+            self.events.push(H3Event.Trailers(id))
+            return Result.Ok(true)
+        }
+        local length: Option<u64> = Option.None
+        if self.role == Http3Role.Server {
+            local read = requestHead(fields, self.limits.connectProtocol, &length)
+            if read.isErr() { return self.streamError(id, H3_MESSAGE_ERROR) }
+            local request = read.unwrap()
+            request.version = Version.Http3
+            stream.headReceived = true
+            stream.length = length
+            stream.headRequest = methodText(&request.method) == "HEAD"
+            stream.tunnel = methodText(&request.method) == "CONNECT"
+            local priority = request.headers.get("priority")
+            if priority.isSome() {
+                local value = priority.unwrap()
+                readPriority(value.asStr(), &stream.urgency, &stream.incremental)
+            }
+            stream.requests.push(request)
+            self.events.push(H3Event.Request(id))
+            return Result.Ok(true)
+        }
+        local read = responseHead(fields, &length)
+        if read.isErr() { return self.streamError(id, H3_MESSAGE_ERROR) }
+        local response = read.unwrap()
+        response.version = Version.Http3
+        local status = response.status
+        if status < 200 {
+            stream.interim++
+            if stream.interim > MAX_INTERIM { return self.streamError(id, H3_MESSAGE_ERROR) }
+            self.events.push(H3Event.Informational(id, status))
+            return Result.Ok(true)
+        }
+        stream.headReceived = true
+        stream.tunnel = stream.tunnel && status < 300
+        if !stream.tunnel {
+            local bodyless = stream.headRequest || status == 204 || status == 304
+            stream.length = bodyless ? Option.Some(0) : length
+        }
+        stream.responses.push(response)
+        self.events.push(H3Event.Response(id))
+        return Result.Ok(true)
+    }
+
+    // ---- sending ----
+
+    fn findOpen(self, id: u64) -> Result<usize, HttpError> {
+        if self.dead { return Result.Err(HttpError.Unusable) }
+        local at = self.indexOf(id)
+        if at.isNone() { return Result.Err(HttpError.Unusable) }
+        return Result.Ok(at.unwrap())
+    }
+
+    /// The HEADERS frame of a field list.
+    fn headersFrame(self, fields: *Headers, out: *String) -> Result<bool, HttpError> {
+        local size: u64 = 0
+        for field in fields.items { size += (field.name.length() + field.value.length() + 32) as u64 }
+        if size > self.peerHeaderList { return Result.Err(refused("the header list is over the peer's limit")) }
+        local section = String()
+        self.encoder.begin(&section)
+        for field in fields.items {
+            self.encoder.field(field.name.asStr(), field.value.asStr(), isSensitive(field.name.asStr()), &section)
+        }
+        writeFrame(out, HEADERS, section.asStr())
+        return Result.Ok(true)
+    }
+
+    /// A server that answered without reading the whole request asks the client to stop (section 4.1).
+    fn finishResponse(self, id: u64) -> Result<bool, HttpError> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Result.Ok(true) }
+        local index = at.unwrap()
+        local stream = self.streams.get(index)
+        if self.role == Http3Role.Server && stream.role == StreamRole.Request && stream.localClosed &&
+            !stream.remoteClosed && !stream.tunnel && stream.requests.isEmpty() {
+            local stopped = self.quic.stopSending(id, H3_NO_ERROR)
+            if stopped.isErr() { return io<bool>(stopped.unwrapErr()) }
+            self.drop_(index)
+            return Result.Ok(true)
+        }
+        self.release(id)
+        return Result.Ok(true)
+    }
+
+    /// Opens a stream with a request and gives its number; `end` says that it has no body. `request.authority` or a `Host`
+    /// field names the server.
+    ///
+    /// An extended CONNECT (RFC 9220) is a request with `Method.Connect` and `request.protocol` set. It needs the server's
+    /// setting: read events until `allowsConnectProtocol`. After a 2xx `Response` event and `takeResponse`, `h3Tunnel` gives
+    /// the stream. The body of a CONNECT stays open, whatever `end` says.
+    fn request(self, request: *Request, end: bool) -> Result<u64, HttpError> {
+        if self.role != Http3Role.Client { return Result.Err(refused("only a client opens requests")) }
+        if request.protocol.length() > 0 && !self.peerConnectProtocol {
+            return Result.Err(refused("the server did not enable extended CONNECT"))
+        }
+        if self.dead || self.goAwayReceived.isSome() || self.goAwaySent.isSome() { return Result.Err(HttpError.Unusable) }
+        local fields = requestFields(request)?
+        local frame = String()
+        self.headersFrame(&fields, &frame)?
+        self.start()?
+        local opened = self.quic.open(true)
+        if opened.isErr() { return io<u64>(opened.unwrapErr()) }
+        local id = opened.unwrap()
+        local connect = methodText(&request.method) == "CONNECT"
+        local stream = H3Stream(id, StreamRole.Request)
+        stream.out.append(&frame)
+        stream.headSent = true
+        stream.headRequest = methodText(&request.method) == "HEAD"
+        stream.tunnel = connect
+        stream.finQueued = end && !connect
+        self.streams.push(stream)
+        self.flush(self.streams.length() - 1)?
+        return Result.Ok(id)
+    }
+
+    /// Sends the response to the request of a stream; `end` says that it has no body. A 1xx response may come before the
+    /// final one.
+    fn respond(self, id: u64, response: *Response, end: bool) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        local stream = self.streams.get(at)
+        if self.role != Http3Role.Server || stream.headSent { return Result.Err(refused("no request to answer")) }
+        local status = response.status
+        local fields = responseFields(response)?
+        if status < 200 {
+            if end { return Result.Err(refused("an interim response ends nothing")) }
+            self.headersFrame(&fields, &stream.out)?
+            return self.flush(at)
+        }
+        local bodyless = stream.headRequest || status == 204 || status == 304
+        self.headersFrame(&fields, &stream.out)?
+        stream.tunnel = stream.tunnel && status < 300
+        stream.headSent = true
+        stream.noBody = bodyless
+        stream.finQueued = end || bodyless
+        self.flush(at)?
+        return self.finishResponse(id)
+    }
+
+    /// How many more bytes `send` takes for a stream. The bound is for all streams together.
+    fn sendRoom(self, id: u64) -> usize {
+        if self.indexOf(id).isNone() { return 0 }
+        local queued: usize = 0
+        for i in 0..self.streams.length() { queued += self.streams.get(i).queued() }
+        return queued < self.limits.maxQueued ? self.limits.maxQueued - queued : 0
+    }
+
+    /// Sends body bytes. What QUIC does not take waits and goes on its `Writable` events.
+    fn send(self, id: u64, data: *String, end: bool) -> Result<bool, HttpError> { return self.send(id, data.asStr(), end) }
+
+    /// The same for a literal.
+    fn send(self, id: u64, data: str, end: bool) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        local stream = self.streams.get(at)
+        if stream.noBody { return Result.Ok(true) }
+        if !stream.headSent || stream.finQueued { return Result.Err(refused("the stream takes no body")) }
+        if data.len > self.sendRoom(id) { return Result.Err(refused("too much is waiting for QUIC")) }
+        if data.len > 0 { writeFrame(&stream.out, DATA, data) }
+        stream.finQueued = end
+        self.flush(at)?
+        return self.finishResponse(id)
+    }
+
+    /// Ends the body of a stream with trailer fields.
+    fn sendTrailers(self, id: u64, trailers: *Headers) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        local stream = self.streams.get(at)
+        if !stream.headSent || stream.finQueued { return Result.Err(refused("the stream takes no trailers")) }
+        local fields = Headers()
+        addFields(trailers, &fields, false)?
+        self.headersFrame(&fields, &stream.out)?
+        stream.finQueued = true
+        self.flush(at)?
+        return self.finishResponse(id)
+    }
+
+    /// Ends a stream at once; `H3_REQUEST_CANCELLED` when the answer is no longer wanted.
+    fn reset(self, id: u64, code: u64) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        self.abort(id, code)?
+        self.drop_(at)
+        return Result.Ok(true)
+    }
+
+    /// Takes no new requests and lets the open ones finish (section 5.2).
+    fn shutdown(self) -> Result<bool, HttpError> {
+        if self.dead || self.goAwaySent.isSome() { return Result.Err(HttpError.Unusable) }
+        self.start()?
+        local last: u64 = self.role == Http3Role.Server ? self.nextRequest : 0
+        self.goAwaySent = Option.Some(last)
+        local payload = String()
+        writeNumber(&payload, last)
+        local frame = String()
+        writeFrame(&frame, GOAWAY, payload.asStr())
+        return self.tell(self.control, frame.asStr())
+    }
+
+    /// Ends the connection, with open streams or without.
+    fn close(self) -> Result<bool, HttpError> {
+        if self.dead { return Result.Ok(true) }
+        self.dead = true
+        local closed = self.quic.close(H3_NO_ERROR, "")
+        if closed.isErr() { return io<bool>(closed.unwrapErr()) }
+        return Result.Ok(true)
+    }
+
+    /// Tells the server how urgent a response is: 0 first to 7 last, and whether parts of it are useful (RFC 9218).
+    fn prioritize(self, id: u64, urgency: u8, incremental: bool) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        if self.role != Http3Role.Client || urgency > 7 { return Result.Err(refused("no priority to send")) }
+        local payload = String()
+        writeNumber(&payload, id)
+        local value = format("u={}", urgency as u64)
+        if incremental { value.append(", i") }
+        payload.append(&value)
+        local frame = String()
+        writeFrame(&frame, PRIORITY_UPDATE, payload.asStr())
+        return self.tell(self.control, frame.asStr())
+    }
+
+    // ---- what arrived ----
+
+    /// The request of a `Request` event, once.
+    fn takeRequest(self, id: u64) -> Option<Request> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Option.None }
+        local stream = self.streams.get(at.unwrap())
+        if stream.requests.isEmpty() { return Option.None }
+        local request = stream.requests.pop()
+        self.release(id)
+        return Option.Some(request)
+    }
+
+    /// The response of a `Response` event, once.
+    fn takeResponse(self, id: u64) -> Option<Response> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Option.None }
+        local stream = self.streams.get(at.unwrap())
+        if stream.responses.isEmpty() { return Option.None }
+        local response = stream.responses.pop()
+        self.release(id)
+        return Option.Some(response)
+    }
+
+    /// Appends at most `max` body bytes of a stream to `out`: the count. 0 when none are there now; the body is complete once
+    /// `End` was seen.
+    fn read(self, id: u64, out: *String, max: usize) -> Result<usize, HttpError> {
+        if self.indexOf(id).isNone() {
+            if !self.done.contains(&id) || self.cutShort.contains(&id) { return Result.Err(HttpError.Unusable) }
+            return Result.Ok(0)
+        }
+        local total: usize = 0
+        while total < max {
+            local at = self.indexOf(id)
+            if at.isNone() { break }
+            local stream = self.streams.get(at.unwrap())
+            if stream.dataLeft == 0 { break }
+            local want = stream.dataLeft < (max - total) as u64 ? stream.dataLeft as usize : max - total
+            local n = stream.buffered() < want ? stream.buffered() : want
+            if n > 0 {
+                out.append(stream.input.asStr()[stream.at..stream.at + n])
+                stream.at += n
+            } else {
+                local got = self.quic.read(id, out, want)
+                if got.isErr() { return io<usize>(got.unwrapErr()) }
+                local read = got.unwrap()
+                if read.fin { stream.finished = true }
+                n = read.count
+                if n == 0 {
+                    if stream.finished {
+                        local e = HttpError.Protocol(H3_FRAME_ERROR, String("the stream ended inside a frame"))
+                        return Result.Err(self.fail(e))
+                    }
+                    stream.announced = false
+                    break
+                }
+            }
+            total += n
+            stream.dataLeft -= n as u64
+            if stream.dataLeft == 0 {
+                local parsed = self.parse(id)
+                if parsed.isErr() { return Result.Err(self.fail(parsed.unwrapErr())) }
+            }
+        }
+        return Result.Ok(total)
+    }
+
+    /// The trailer fields of a `Trailers` event, once.
+    fn trailers(self, id: u64) -> Headers {
+        local at = self.indexOf(id)
+        if at.isNone() { return Headers() }
+        local stream = self.streams.get(at.unwrap())
+        if stream.trailersIn.isEmpty() { return Headers() }
+        local trailers = stream.trailersIn.pop()
+        self.release(id)
+        return trailers
+    }
+
+    /// The urgency of a request and whether it is incremental, from its `priority` field and later updates.
+    fn urgency(self, id: u64) -> (u8, bool) {
+        local at = self.indexOf(id)
+        if at.isNone() { return (3 as u8, false) }
+        local stream = self.streams.get(at.unwrap())
+        return (stream.urgency, stream.incremental)
+    }
+
+    fn allowsConnectProtocol(self) -> bool { return self.peerConnectProtocol }
+
+    /// Whether the connection can still carry new requests.
+    fn isUsable(self) -> bool { return !self.dead && self.goAwayReceived.isNone() && self.goAwaySent.isNone() }
+
+    /// Stops the `Body` and `End` events of an accepted tunnel, which its reader does not take.
+    fn quieten(self, id: u64) -> bool {
+        local at = self.indexOf(id)
+        if at.isNone() { return false }
+        local stream = self.streams.get(at.unwrap())
+        if !stream.tunnel || !stream.headSent || !stream.headReceived { return false }
+        stream.quiet = true
+        return true
+    }
+
+    /// Whether no more body bytes of a stream will come.
+    fn hasEnded(self, id: u64) -> bool {
+        local at = self.indexOf(id)
+        return at.isNone() || self.streams.get(at.unwrap()).remoteClosed
+    }
+
+    /// Whether `send` still has a stream to add to.
+    fn takesBody(self, id: u64) -> bool {
+        local at = self.indexOf(id)
+        return at.isSome() && !self.streams.get(at.unwrap()).finQueued
+    }
+}
+
+/// `u=N` and `i` of the `priority` field (RFC 9218 section 4); what cannot be read keeps its default.
+fn readPriority(value: str, urgency: *u8, incremental: *bool) {
+    local all = String(value)
+    for member in all.split(",") {
+        local text = member.trim()
+        if text.equals("i") || text.equals("i=?1") {
+            *incremental = true
+        } else if text.equals("i=?0") {
+            *incremental = false
+        } else if text.length() == 3 && text.startsWith("u=") && text.at(2) >= b'0' && text.at(2) <= b'7' {
+            *urgency = text.at(2) - b'0'
+        }
+    }
+}
+
+#if test
+from "quic" import FakeQuic, join, NOTHING_YET
+from "tunnel" import h3Tunnel
+
+/// The events of a connection for what QUIC has, as "kind id" items, and the error that stopped it.
+fn pull(connection: *Http3Connection) -> String {
+    local out = String()
+    while true {
+        local got = connection.next()
+        if got.isErr() {
+            local e = got.unwrapErr()
+            if !isWouldBlock(&e) {
+                if out.length() > 0 { out.push(b' ') }
+                out.append(describe(&e).asStr())
+            }
+            break
+        }
+        local event = got.unwrap()
+        if event.isNone() { break }
+        note(&out, event.unwrap())
+    }
+    return out
+}
+
+fn isWouldBlock(error: *HttpError) -> bool {
+    switch *error {
+        case HttpError.Io(code) { return code == NOTHING_YET }
+        default { return false }
+    }
+}
+
+fn note(out: *String, event: H3Event) {
+    if out.length() > 0 { out.push(b' ') }
+    switch event {
+        case H3Event.Request(id) { out.append(format("request:{}", id).asStr()) }
+        case H3Event.Response(id) { out.append(format("response:{}", id).asStr()) }
+        case H3Event.Informational(id, status) { out.append(format("interim:{}:{}", id, status as u64).asStr()) }
+        case H3Event.Body(id) { out.append(format("body:{}", id).asStr()) }
+        case H3Event.Trailers(id) { out.append(format("trailers:{}", id).asStr()) }
+        case H3Event.End(id) { out.append(format("end:{}", id).asStr()) }
+        case H3Event.Reset(id, code) { out.append(format("reset:{}:{}", id, code).asStr()) }
+        case H3Event.GoAway(id) { out.append(format("goaway:{}", id).asStr()) }
+    }
+}
+
+/// Lets both ends take their events until neither has more, and appends what each saw.
+fn exchange(client: *Http3Connection, server: *Http3Connection, seenC: *String, seenS: *String) {
+    while true {
+        local atServer = pull(server)
+        local atClient = pull(client)
+        if atServer.length() > 0 {
+            seenS.append(atServer.asStr())
+            seenS.push(b' ')
+        }
+        if atClient.length() > 0 {
+            seenC.append(atClient.asStr())
+            seenC.push(b' ')
+        }
+        if atServer.length() == 0 && atClient.length() == 0 { break }
+    }
+}
+
+fn get(path: str) -> Request {
+    local request = Request(Method.Get, path)
+    request.authority.append("h")
+    return request
+}
+
+fn post(path: str) -> Request {
+    local request = Request(Method.Post, path)
+    request.authority.append("h")
+    return request
+}
+
+fn count(text: *String, part: str) -> usize {
+    local n: usize = 0
+    local all = text.split(" ")
+    for item in all {
+        if item.startsWith(part) { n++ }
+    }
+    return n
+}
+
+@test fn aRequestAndAResponseWithBodies() {
+    for limit in [1, 7, 1048576] {
+        local c = FakeQuic(true)
+        local s = FakeQuic(false)
+        join(&c, &s)
+        c.writeLimit = limit as usize
+        s.writeLimit = limit as usize
+        local client = Http3Connection(c, Http3Role.Client)
+        local server = Http3Connection(s, Http3Role.Server)
+        local request = post("/a")
+        request.headers.add("Accept", "x")
+        local id = client.request(&request, false).unwrap()
+        client.send(id, "hello", true).unwrap()
+        local seenC = String()
+        local seenS = String()
+        // a short write leaves the rest for `Writable`
+        for round in 0..200 {
+            c.events.push(QuicEvent.Writable(id))
+            c.events.push(QuicEvent.Writable(client.control))
+            exchange(&client, &server, &seenC, &seenS)
+        }
+        assert!(id == 0 && count(&seenS, "request:0") == 1 && count(&seenS, "end:0") == 0)
+        local got = server.takeRequest(0).unwrap()
+        assert!(got.target.equals("/a") && got.authority.equals("h") && got.headers.get("accept").unwrap().equals("x"))
+        assert!(got.version == Version.Http3)
+        local body = String()
+        assert!(server.read(0, &body, 100).unwrap() == 5 && body.equals("hello"))
+        exchange(&client, &server, &seenC, &seenS)
+        assert!(count(&seenS, "end:0") == 1)
+        server.respond(0, &Response(200), false).unwrap()
+        server.send(0, "world", true).unwrap()
+        for round in 0..200 {
+            s.events.push(QuicEvent.Writable(id))
+            s.events.push(QuicEvent.Writable(server.control))
+            exchange(&client, &server, &seenC, &seenS)
+        }
+        assert!(count(&seenC, "response:0") == 1)
+        assert!(client.takeResponse(0).unwrap().status == 200)
+        local answer = String()
+        while client.read(0, &answer, 2).unwrap() > 0 { }
+        exchange(&client, &server, &seenC, &seenS)
+        assert!(answer.equals("world") && count(&seenC, "end:0") == 1)
+        assert!(client.requests() == 0 && server.requests() == 0)
+    }
+}
+
+@test fn aBodyStaysInQuicUntilItIsRead() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    local id = client.request(&post("/big"), false).unwrap()
+    local big = String()
+    for i in 0..200000 { big.push((i % 251) as u8) }
+    client.send(id, &big, true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(s.waiting(id).len > 190000 && server.streams.get(server.indexOf(id).unwrap()).input.length() <= PIECE)
+    local got = String()
+    while server.read(id, &got, 10000).unwrap() > 0 { }
+    assert!(got.equals(&big))
+}
+
+@test fn interimTrailersAndHead() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    local request = Request(Method.Head, "/h")
+    request.authority.append("h")
+    client.request(&request, true).unwrap()
+    client.request(&get("/t"), true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    local head = Response(200)
+    head.headers.add("content-length", "10")
+    server.respond(0, &Response(103), false).unwrap()
+    server.respond(0, &head, false).unwrap()
+    server.send(0, "not sent", true).unwrap()
+    server.respond(4, &Response(200), false).unwrap()
+    server.send(4, "x", false).unwrap()
+    local trailers = Headers()
+    trailers.add("X-Sum", "9")
+    server.sendTrailers(4, &trailers).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    local body = String()
+    assert!(client.read(4, &body, 10).unwrap() == 1)
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(count(&seenC, "interim:0:103") == 1 && count(&seenC, "end:0") == 1 && count(&seenC, "body:0") == 0)
+    assert!(count(&seenC, "trailers:4") == 1 && count(&seenC, "end:4") == 1)
+    assert!(client.trailers(4).get("x-sum").unwrap().equals("9"))
+}
+
+@test fn anExtendedConnectGivesAStreamEachWay() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    server.limits.connectProtocol = true
+    local request = Request(Method.Connect, "/chat")
+    request.authority.append("h")
+    request.protocol.append("websocket")
+    assert!(client.request(&request, false).isErr())
+    client.start().unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(client.allowsConnectProtocol())
+    local id = client.request(&request, false).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(server.takeRequest(id).unwrap().protocol.equals("websocket") && h3Tunnel(&server, id).isNone())
+    server.respond(id, &Response(200), false).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(client.takeResponse(id).unwrap().status == 200)
+    local atClient = h3Tunnel(&client, id).unwrap()
+    local atServer = h3Tunnel(&server, id).unwrap()
+    assert!(atClient.write("ping").unwrap() == 4)
+    local got = String()
+    assert!(atServer.read(&got, 100).unwrap() == 4 && got.equals("ping"))
+    atServer.write("pong").unwrap()
+    atServer.close().unwrap()
+    local back = String()
+    assert!(atClient.read(&back, 100).unwrap() == 4 && back.equals("pong") && atClient.read(&back, 100).unwrap() == 0)
+}
+
+@test fn shutdownRejectsWhatComesLater() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    client.request(&get("/1"), true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    server.shutdown().unwrap()
+    client.request(&get("/2"), true).unwrap()        // on its way before the GOAWAY was seen
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(count(&seenC, "goaway:4") == 1 && count(&seenC, "reset:4:267") == 1 && count(&seenS, "request:4") == 0)
+    assert!(!client.isUsable() && client.request(&get("/3"), true).isErr())
+    server.respond(0, &Response(204), true).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    assert!(client.takeResponse(0).unwrap().status == 204)
+}
+
+@test fn anEarlyAnswerStopsTheUpload() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    local id = client.request(&post("/"), false).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    local taken = server.takeRequest(id)
+    server.respond(id, &Response(413), false).unwrap()
+    server.send(id, "no", true).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    local body = String()
+    assert!(client.takeResponse(id).unwrap().status == 413 && client.read(id, &body, 10).unwrap() == 2)
+    assert!(client.send(id, "late", true).isErr())
+}
+
+// ---- hostile input ----
+
+/// A server, the raw client end that feeds it, and its peer for the fake.
+struct Raw {
+    client: FakeQuic
+    server: FakeQuic
+}
+
+/// Writes `bytes` on stream `id` of the raw client.
+fn put(c: *FakeQuic, id: u64, bytes: *String, fin: bool) {
+    local n = c.write(id, bytes.asStr(), fin).unwrap()
+}
+
+/// The control stream of a client with empty SETTINGS, followed by `frames`.
+fn control(frames: str) -> String {
+    local out = String()
+    writeNumber(&out, CONTROL_STREAM)
+    writeFrame(&out, SETTINGS, "")
+    out.append(frames)
+    return out
+}
+
+fn framed(kind: u64, payload: str) -> String {
+    local out = String()
+    writeFrame(&out, kind, payload)
+    return out
+}
+
+/// What a server makes of bytes on one stream of a client.
+fn serve(id: u64, bytes: *String, fin: bool) -> String {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    put(&c, id, bytes, fin)
+    return pull(&server)
+}
+
+fn refusedWith(seen: String, code: u64) -> bool {
+    local start = format("protocol error {}:", code)
+    return seen.startsWith(start.asStr())
+}
+
+/// The HEADERS frame of a request; `length` is its `content-length` when not empty.
+fn head(method: str, length: str) -> String {
+    local encoder = QpackEncoder()
+    local section = String()
+    encoder.begin(&section)
+    encoder.field(":method", method, false, &section)
+    encoder.field(":scheme", "https", false, &section)
+    encoder.field(":path", "/", false, &section)
+    encoder.field(":authority", "h", false, &section)
+    if length.len > 0 { encoder.field("content-length", length, false, &section) }
+    return framed(HEADERS, section.asStr())
+}
+
+@test fn theControlStreamStartsWithSettingsAndStaysOpen() {
+    local late = String()
+    writeNumber(&late, CONTROL_STREAM)
+    writeFrame(&late, GOAWAY, "\x00")
+    assert!(refusedWith(serve(2, &late, false), H3_MISSING_SETTINGS))
+    assert!(refusedWith(serve(2, &control(""), true), H3_CLOSED_CRITICAL_STREAM))
+    for frame in [DATA, HEADERS, PUSH_PROMISE, SETTINGS, 2, 6, 8, 9] {
+        local extra = framed(*frame, "")
+        assert!(refusedWith(serve(2, &control(extra.asStr()), false), H3_FRAME_UNEXPECTED))
+    }
+    local push = framed(CANCEL_PUSH, "\x00")
+    assert!(refusedWith(serve(2, &control(push.asStr()), false), H3_ID_ERROR))
+    local down = framed(MAX_PUSH_ID, "\x05")
+    down.append(framed(MAX_PUSH_ID, "\x04").asStr())
+    assert!(refusedWith(serve(2, &control(down.asStr()), false), H3_ID_ERROR))
+}
+
+@test fn badSettingsAreRefused() {
+    for payload in ["\x02\x00", "\x04\x01", "\x06\x01\x06\x02", "\x08\x02", "\x06"] {
+        local bytes = String()
+        writeNumber(&bytes, CONTROL_STREAM)
+        writeFrame(&bytes, SETTINGS, *payload)
+        local seen = serve(2, &bytes, false)
+        assert!(refusedWith(seen.clone(), H3_SETTINGS_ERROR) || refusedWith(seen, H3_FRAME_ERROR))
+    }
+}
+
+@test fn eachCriticalStreamComesOnce() {
+    for kind in [CONTROL_STREAM, ENCODER_STREAM, DECODER_STREAM] {
+        local c = FakeQuic(true)
+        local s = FakeQuic(false)
+        join(&c, &s)
+        local server = Http3Connection(s, Http3Role.Server)
+        local bytes = *kind == CONTROL_STREAM ? control("") : String()
+        if *kind != CONTROL_STREAM { writeNumber(&bytes, *kind) }
+        put(&c, 2, &bytes, false)
+        put(&c, 6, &bytes, false)
+        assert!(refusedWith(pull(&server), H3_STREAM_CREATION_ERROR))
+        assert!(s.closedWith == H3_STREAM_CREATION_ERROR)
+    }
+    local push = String("\x01\x00")
+    assert!(refusedWith(serve(2, &push, false), H3_STREAM_CREATION_ERROR))
+}
+
+@test fn anUnknownStreamTypeIsDropped() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    local bytes = String("\x21junk")
+    put(&c, 2, &bytes, false)
+    assert!(pull(&server).length() == 0 && s.stream(2).stopped)
+}
+
+@test fn requestStreamsTakeOnlyTheirFrames() {
+    local early = framed(DATA, "x")
+    assert!(refusedWith(serve(0, &early, false), H3_FRAME_UNEXPECTED))
+    for frame in [SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, PUSH_PROMISE, 2, 9] {
+        local bytes = framed(*frame, "")
+        assert!(refusedWith(serve(0, &bytes, false), H3_FRAME_UNEXPECTED))
+    }
+    local unknown = framed(33, "pad")
+    unknown.append(head("GET", "").asStr())
+    assert!(serve(0, &unknown, true).equals("request:0 end:0"))
+    local cut = head("GET", "")
+    cut.append("\x00\x05ab")
+    local seen = serve(0, &cut, true)
+    assert!(seen.startsWith("request:0 body:0"))
+    local torn = String("\x01")
+    assert!(refusedWith(serve(0, &torn, true), H3_FRAME_ERROR))
+}
+
+@test fn aMalformedOrIncompleteRequestResetsItsStream() {
+    local nothing = String()
+    assert!(serve(0, &nothing, true).length() == 0)
+    local encoder = QpackEncoder()
+    local section = String()
+    encoder.begin(&section)
+    encoder.field(":method", "GET", false, &section)
+    local bad = framed(HEADERS, section.asStr())
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    put(&c, 0, &bad, false)
+    assert!(pull(&server).length() == 0 && server.resets == 1 && s.stream(0).stopped)
+}
+
+@test fn aBodyThatDiffersFromItsLengthResetsTheStream() {
+    local long_ = head("POST", "1")
+    long_.append(framed(DATA, "ab").asStr())
+    assert!(serve(0, &long_, true).equals("request:0 reset:0:270"))
+    local short_ = head("POST", "3")
+    short_.append(framed(DATA, "ab").asStr())
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    put(&c, 0, &short_, true)
+    assert!(pull(&server).equals("request:0 body:0"))
+    local body = String()
+    assert!(server.read(0, &body, 10).unwrap() == 2)
+    assert!(pull(&server).equals("reset:0:270"))
+}
+
+@test fn manyResetRequestsEndTheConnection() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    local bytes = head("GET", "")
+    for i in 0..300 {
+        put(&c, (i * 4) as u64, &bytes, false)
+        local cancelled = c.reset((i * 4) as u64, H3_REQUEST_CANCELLED)
+    }
+    local seen = pull(&server)
+    assert!(s.closedWith == H3_EXCESSIVE_LOAD && server.nextRequest <= 808)
+}
+
+@test fn floodsOfIgnoredFramesEndTheConnection() {
+    local frames = String()
+    for i in 0..1100 { writeFrame(&frames, 33, "") }
+    assert!(refusedWith(serve(2, &control(frames.asStr()), false), H3_EXCESSIVE_LOAD))
+    assert!(refusedWith(serve(0, &frames, false), H3_EXCESSIVE_LOAD))
+    local goaways = String()
+    for i in 0..1100 { writeFrame(&goaways, GOAWAY, "\x00") }
+    assert!(refusedWith(serve(2, &control(goaways.asStr()), false), H3_EXCESSIVE_LOAD))
+}
+
+@test fn aLargeHeadResetsItsStream() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    server.limits.maxHeaderList = 100
+    local bytes = head("GET", "")
+    put(&c, 0, &bytes, true)
+    assert!(pull(&server).length() == 0 && server.resets == 1)
+}
+
+@test fn aHeadWaitsForItsQpackInserts() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    // needs one insert: capacity 4096 wraps after 256, so 2 stands for 1
+    local section = String("\x02\x00\xd1\xd7\xc1\x80")
+    local bytes = framed(HEADERS, section.asStr())
+    put(&c, 0, &bytes, true)
+    assert!(pull(&server).length() == 0)
+    local inserts = String("\x02\x3f\xe1\x1f\xc0\x01h")       // type, capacity 4096, :authority: h
+    put(&c, 2, &inserts, false)
+    assert!(pull(&server).equals("request:0 end:0"))
+    assert!(server.takeRequest(0).unwrap().authority.equals("h"))
+}
+
+@test fn moreBlockedStreamsThanAllowedEndTheConnection() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    server.limits.blockedStreams = 1
+    local section = String("\x02\x00\x80")
+    local bytes = framed(HEADERS, section.asStr())
+    put(&c, 0, &bytes, false)
+    put(&c, 4, &bytes, false)
+    assert!(refusedWith(pull(&server), 512))
+}
+
+@test fn aResetStreamIsNotReadAsAWholeBody() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    local id = client.request(&post("/"), false).unwrap()
+    client.send(id, "part", false).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    client.reset(id, H3_REQUEST_CANCELLED).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    local body = String()
+    assert!(count(&seenS, "reset:0:268") == 1 && server.read(id, &body, 10).isErr())
+}
+
+@test fn anAbandonedStreamGivesItsBlockedSlotBack() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    server.limits.blockedStreams = 1
+    local section = String("\x02\x00\x80")
+    local bytes = framed(HEADERS, section.asStr())
+    for i in 0..20 {
+        local id = (i * 4) as u64
+        put(&c, id, &bytes, false)
+        assert!(pull(&server).length() == 0)
+        local cancelled = c.reset(id, H3_REQUEST_CANCELLED)
+        assert!(pull(&server).length() == 0)
+    }
+    assert!(s.closedWith == 0 && server.requests() == 0)
+    server.limits.blockedStreams = 0
+    put(&c, 100, &bytes, false)
+    assert!(refusedWith(pull(&server), DECOMPRESSION_FAILED))
+}
+
+@test fn trailersCountAgainstTheHeadLimit() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local server = Http3Connection(s, Http3Role.Server)
+    server.limits.maxHeaderList = 200
+    local section = String("\x00\x00")
+    for i in 0..100 { section.push(0xd1) }          // :method GET from the static table, a byte each
+    local bytes = head("GET", "")
+    bytes.append(framed(HEADERS, section.asStr()).asStr())
+    put(&c, 0, &bytes, true)
+    assert!(pull(&server).equals("request:0 reset:0:263"))
+}
+
+@test fn theUrgencyOfARequestCanBeChanged() {
+    local c = FakeQuic(true)
+    local s = FakeQuic(false)
+    join(&c, &s)
+    local client = Http3Connection(c, Http3Role.Client)
+    local server = Http3Connection(s, Http3Role.Server)
+    local request = get("/")
+    request.headers.add("priority", "u=5")
+    local id = client.request(&request, true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &server, &seenC, &seenS)
+    local (urgency, incremental) = server.urgency(id)
+    assert!(urgency == 5 && !incremental)
+    client.prioritize(id, 1, true).unwrap()
+    exchange(&client, &server, &seenC, &seenS)
+    local (later, parts) = server.urgency(id)
+    assert!(later == 1 && parts)
+}
+#endif

@@ -1,7 +1,8 @@
 # xl-http
 
-HTTP types and HTTP/1.1 and HTTP/2 connections for [xlang](https://github.com/hasirciogluhq/xlang), over any byte stream. The
-package opens no socket and needs only the standard library. HTTP/3 is not implemented yet.
+HTTP types and HTTP/1.1, HTTP/2 and HTTP/3 connections for [xlang](https://github.com/hasirciogluhq/xlang). The package
+opens no socket and needs only the standard library. HTTP/1.1 and HTTP/2 run over any byte stream; HTTP/3 runs over a QUIC
+connection that you provide.
 
 ```
 xl pkg install github.com/hasirciogluhq/xl-http
@@ -97,6 +98,26 @@ request.headers.add("sec-websocket-version", "13")
 local id = client.request(&request, false)?
 ```
 
+## HTTP/3
+
+xl-http has no QUIC. Implement `QuicConnection` over one (ALPN `h3`):
+
+```xl
+export interface QuicConnection {
+    fn next(self) -> Result<Option<QuicEvent>, i32>                          // Readable, Writable, Reset, Stopped, Closed
+    fn open(self, bidirectional: bool) -> Result<u64, i32>
+    fn read(self, stream: u64, into: *String, max: usize) -> Result<QuicRead, i32>     // a count and `fin`
+    fn write(self, stream: u64, data: str, fin: bool) -> Result<usize, i32>   // may take less
+    fn reset(self, stream: u64, code: u64) -> Result<bool, i32>               // RESET_STREAM
+    fn stopSending(self, stream: u64, code: u64) -> Result<bool, i32>
+    fn close(self, code: u64, reason: str) -> Result<bool, i32>
+}
+```
+
+`Http3Connection` is then used like `Http2Connection`: `next` gives events, `request` or `takeRequest`, `respond`, `send`,
+`read`. Stream numbers are `u64`. Body bytes stay in QUIC until `read`, so call it until it gives 0 after a `Body` event.
+`h3Tunnel` is the `ByteStream` of an extended CONNECT (RFC 9220).
+
 ## Helpers
 
 Byte ranges, conditional requests, content negotiation, `Cache-Control`, HTTP dates and URLs.
@@ -113,9 +134,11 @@ Import from the package root only; `src/index.xl` is the facade.
 | `h1/parse`, `h1/framing`, `h1/write` | HTTP/1.1 reading and writing of heads, without I/O |
 | `h1/read`, `h1/send` | heads and bodies from and to a stream |
 | `h1/client`, `h1/server` | the two connections |
-| `coding/` | integers and the Huffman code that header compression shares |
-| `h2/frame`, `h2/fields`, `h2/hpack/` | frames, messages as field lists and HPACK, without I/O |
-| `h2/connection`, `h2/state`, `h2/tunnel` | the connection, its streams, and one stream as a `ByteStream` |
+| `fields` | messages as the field lists of HTTP/2 and HTTP/3 |
+| `coding/` | integers, the Huffman code and the field table that header compression shares |
+| `h2/frame`, `h2/hpack/`, `h3/frame`, `h3/qpack/` | frames, HPACK and QPACK, without I/O |
+| `h2/connection`, `h2/state`, `h2/tunnel` | the HTTP/2 connection, its streams, and one stream as a `ByteStream` |
+| `h3/quic`, `h3/connection`, `h3/state`, `h3/tunnel` | what HTTP/3 needs from QUIC, and the same three for HTTP/3 |
 | `semantics/` | range, conditional, negotiation, cache |
 
 ## More

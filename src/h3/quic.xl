@@ -1,0 +1,166 @@
+// What HTTP/3 needs from a QUIC connection (RFC 9000). The caller implements it over a QUIC transport; xl-http has none.
+// `FakeQuic` is the in-memory pair of the tests.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+
+/// Stream numbers are those of QUIC: bit 0 says who opened the stream (0 client, 1 server), bit 1 that it goes one way.
+export enum QuicEvent {
+    /// The stream has bytes or its end to be read; a stream the peer opened shows up this way first.
+    Readable(u64)
+    /// A `write` that took less than it was given can go on.
+    Writable(u64)
+    /// The peer reset its side, with its code (RESET_STREAM).
+    Reset(u64, u64)
+    /// The peer does not read this side any more (STOP_SENDING).
+    Stopped(u64, u64)
+    /// The connection is over, with the peer's application error code.
+    Closed(u64)
+}
+
+export struct QuicRead {
+    count: usize
+    fin: bool           // the stream ends after these bytes
+}
+
+/// The caller's QUIC connection. An `Err` is the caller's own code, such as a timeout; it comes back as `HttpError.Io(code)`.
+/// It must allow the peer to open at least three one-way streams (RFC 9114 section 6.2).
+export interface QuicConnection {
+    /// Waits for the next event. None when the connection was closed and nothing more will come.
+    fn next(self) -> Result<Option<QuicEvent>, i32>
+
+    /// Opens a stream of this end and gives its number.
+    fn open(self, bidirectional: bool) -> Result<u64, i32>
+
+    /// Appends at most `max` bytes of a stream. 0 bytes and no `fin`: nothing is there now. Reading gives the peer credit.
+    fn read(self, stream: u64, into: *String, max: usize) -> Result<QuicRead, i32>
+
+    /// Takes a part of `data`, maybe none while the windows are shut; `fin` ends the stream when all of `data` was taken.
+    fn write(self, stream: u64, data: str, fin: bool) -> Result<usize, i32>
+
+    /// Gives up this side of a stream (RESET_STREAM).
+    fn reset(self, stream: u64, code: u64) -> Result<bool, i32>
+
+    /// Asks the peer to stop sending on a stream (STOP_SENDING).
+    fn stopSending(self, stream: u64, code: u64) -> Result<bool, i32>
+
+    /// Ends the connection with an application error code.
+    fn close(self, code: u64, reason: str) -> Result<bool, i32>
+}
+
+#if test
+export const NOTHING_YET: i32 = 11      // what `next` of the fake gives when it has no event
+
+export class FakeStream {
+    id: u64
+    data: String        // what arrived
+    at: usize           // the next byte to read
+    fin: bool
+    stopped: bool       // this end asked the peer to stop
+
+    fn init(self, id: u64) {
+        self.id = id
+        self.data = String()
+        self.at = 0
+        self.fin = false
+        self.stopped = false
+    }
+}
+
+/// One end of an in-memory connection; `join` makes two ends of it.
+export class FakeQuic {
+    peer: *FakeQuic
+    incoming: Vec<FakeStream>
+    events: Vec<QuicEvent>
+    client: bool
+    bidirectional: u64      // streams opened
+    oneWay: u64
+    writeLimit: usize       // bytes one write takes
+    closedWith: u64         // the code this end closed with; 0: not closed
+
+    fn init(self, client: bool) {
+        self.peer = nil
+        self.incoming = Vec<FakeStream>()
+        self.events = Vec<QuicEvent>()
+        self.client = client
+        self.bidirectional = 0
+        self.oneWay = 0
+        self.writeLimit = 1048576
+        self.closedWith = 0
+    }
+
+    fn stream(self, id: u64) -> *FakeStream {
+        for i in 0..self.incoming.length() {
+            if self.incoming.get(i).id == id { return self.incoming.get(i) }
+        }
+        self.incoming.push(FakeStream(id))
+        return self.incoming.get(self.incoming.length() - 1)
+    }
+
+    /// The bytes waiting on a stream of this end.
+    fn waiting(self, id: u64) -> str {
+        local stream = self.stream(id)
+        return stream.data.asStr()[stream.at..stream.data.length()]
+    }
+}
+
+export fn join(client: *FakeQuic, server: *FakeQuic) {
+    client.peer = server
+    server.peer = client
+}
+
+impl QuicConnection for FakeQuic {
+    fn next(self) -> Result<Option<QuicEvent>, i32> {
+        if self.events.isEmpty() { return Result.Err(NOTHING_YET) }
+        local event = self.events.remove(0)
+        return Result.Ok(Option.Some(event))
+    }
+
+    fn open(self, bidirectional: bool) -> Result<u64, i32> {
+        local kind: u64 = self.client ? 0 : 1
+        if bidirectional {
+            self.bidirectional++
+            return Result.Ok((self.bidirectional - 1) * 4 + kind)
+        }
+        self.oneWay++
+        return Result.Ok((self.oneWay - 1) * 4 + 2 + kind)
+    }
+
+    fn read(self, stream: u64, into: *String, max: usize) -> Result<QuicRead, i32> {
+        local from_ = self.stream(stream)
+        local left = from_.data.length() - from_.at
+        local n = left < max ? left : max
+        into.append(from_.data.asStr()[from_.at..from_.at + n])
+        from_.at += n
+        return Result.Ok(QuicRead { count: n, fin: from_.fin && from_.at == from_.data.length() })
+    }
+
+    fn write(self, stream: u64, data: str, fin: bool) -> Result<usize, i32> {
+        local n = data.len < self.writeLimit ? data.len : self.writeLimit
+        local to = self.peer.stream(stream)
+        to.data.append(data[0..n])
+        if fin && n == data.len { to.fin = true }
+        if n > 0 || fin { self.peer.events.push(QuicEvent.Readable(stream)) }
+        return Result.Ok(n)
+    }
+
+    fn reset(self, stream: u64, code: u64) -> Result<bool, i32> {
+        self.peer.events.push(QuicEvent.Reset(stream, code))
+        return Result.Ok(true)
+    }
+
+    fn stopSending(self, stream: u64, code: u64) -> Result<bool, i32> {
+        self.stream(stream).stopped = true
+        self.peer.events.push(QuicEvent.Stopped(stream, code))
+        return Result.Ok(true)
+    }
+
+    fn close(self, code: u64, reason: str) -> Result<bool, i32> {
+        self.closedWith = code
+        self.peer.events.push(QuicEvent.Closed(code))
+        return Result.Ok(true)
+    }
+}
+#endif

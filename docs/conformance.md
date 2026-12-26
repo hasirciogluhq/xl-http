@@ -34,12 +34,37 @@ Status of each part: done, partial or not done. Tests are in `src`, named with t
 | 14 range requests | partial: `bytes` ranges and `Content-Range`; no `multipart/byteranges` | `theThreeFormsResolveAgainstTheLength`, `contentRangeIsWrittenAndRead` (semantics/range) |
 | 15 status codes | done: reason phrases of the registered codes | `aRegisteredStatusHasItsPhrase` (status) |
 
+## RFC 9113, HTTP/2
+
+h2spec 2.6.0 against `examples/h2server.xl` passes 144 of 146 cases. The two others expect an error for a stream that depends
+on itself, a rule of RFC 7540 that RFC 9113 no longer has. curl with `--http2-prior-knowledge` works against the same server.
+These runs are done by hand, not in CI.
+
+| Section | Status | Test (file in `src`) |
+| --- | --- | --- |
+| 3.2 to 3.4 start by ALPN or prior knowledge, preface | done; ALPN is the caller's; the old `Upgrade: h2c` is not done | `theConnectionStartsWithThePrefaceAndSettings` (h2/connection) |
+| 4 and 6 frames | done | `eachTypeHasItsStreamAndSize`, `paddingStaysInsideThePayload` (h2/frame) |
+| 5.1 stream states and multiplexing | done | `streamsAreAnsweredInAnyOrder`, `framesAgainstTheStreamStateEndTheConnection` (h2/connection) |
+| 5.2 flow control | done | `aBodyLargerThanTheWindowsArrivesAsItIsRead` (h2/connection) |
+| 5.3 priority of RFC 7540 | not done, deprecated | |
+| 6.8 GOAWAY and graceful shutdown | done | `shutdownLetsTheStreamsUnderWayFinish`, `streamsTheServerDidNotTakeAreReported` (h2/connection) |
+| 8.1 messages, trailers, interim responses, early response | done; a client does not wait for `100 Continue` | `interimTrailersAndHead`, `anEarlyAnswerSurvivesTheReset` (h2/connection) |
+| 8.2 and 8.3 fields and pseudo-fields | done | `aMalformedRequestIsRefused`, `aResponseHasOneStatus` (h2/fields) |
+| 8.4 server push | disabled and refused | `pushIsRefused` (h2/connection) |
+| 8.5 CONNECT | done | `aMalformedRequestIsRefused` (h2/fields) |
+
+## RFC 7541, HPACK
+
+| Section | Status | Test |
+| --- | --- | --- |
+| 5 integers and strings, Huffman code | done | `theExamplesOfTheSpecification` (coding/integer), `theCodeIsCompleteAndMatchesTheTable` (coding/huffman) |
+| 2 to 6 tables and representations | done, with the vectors of appendix C.3 to C.6 | `requestsOfAppendixC3`, `requestsOfAppendixC4BothWays`, `responsesOfAppendixC5WithEvictions`, `responsesOfAppendixC6BothWays` (h2/hpack/codec) |
+
 ## Other documents
 
 | Document | Status |
 | --- | --- |
 | RFC 9111 caching | partial: `Cache-Control` is read (`directivesAreReadWithoutCase`, semantics/cache); no cache, `Age` or freshness |
-| RFC 9113 HTTP/2, RFC 7541 HPACK | not done |
-| RFC 9114 HTTP/3, RFC 9204 QPACK | not done |
-| RFC 8441 and RFC 9220 extended CONNECT | not done |
-| RFC 9218 priorities | not done |
+| RFC 8441 extended CONNECT | done: `anExtendedConnectGivesAStreamEachWay`, `anExtendedConnectNeedsTheSetting` (h2) |
+| RFC 9218 priorities | partial: the `priority` field and `PRIORITY_UPDATE` order what a server sends (`theUrgencyOfAStreamCanBeChanged`, h2/connection) |
+| RFC 9114 HTTP/3, RFC 9204 QPACK, RFC 9220 | not done |

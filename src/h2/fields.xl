@@ -1,0 +1,327 @@
+// A decoded field list as a request or a response and back (RFC 9113 section 8, RFC 8441): the pseudo-fields and what a
+// message must not hold. Nothing here does I/O; a list that breaks a rule resets its stream.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError, broken, refused
+from "../text" import isToken, isFieldText, parseDecimal, parseAuthority, trimOws
+from "../headers" import Headers, Field
+from "../method" import Method, methodText
+from "../message" import Request, Response, Version
+
+fn bad<T>(what: str) -> Result<T, HttpError> { return Result.Err(broken(what)) }
+
+/// Fields that belong to one connection of HTTP/1.1 and must not be in a message (section 8.2.2).
+fn isConnectionField(name: str) -> bool {
+    return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" ||
+        name == "upgrade"
+}
+
+/// The rules of one received field name and value (section 8.2.1).
+fn isSound(name: str, value: str) -> bool {
+    if !isToken(name) { return false }
+    for b in name {
+        if b >= b'A' && b <= b'Z' { return false }
+    }
+    if !isFieldText(value) { return false }
+    if value.len == 0 { return true }
+    local first = value[0]
+    local last = value[value.len - 1]
+    return first != b' ' && first != b'\t' && last != b' ' && last != b'\t'
+}
+
+/// Adds a regular field after its checks. `content-length` is read into `length`.
+fn take(field: *Field, into: *Headers, length: *Option<u64>) -> Result<bool, HttpError> {
+    local name = field.name.asStr()
+    local value = field.value.asStr()
+    if !isSound(name, value) { return bad<bool>("invalid field") }
+    if isConnectionField(name) { return bad<bool>("connection-specific field") }
+    if name == "te" && value != "trailers" { return bad<bool>("te other than trailers") }
+    if name == "content-length" {
+        local n = parseDecimal(value)
+        if n.isNone() { return bad<bool>("invalid content-length") }
+        if length.isSome() && length.unwrapOr(0) != n.unwrapOr(0) { return bad<bool>("different content-length values") }
+        *length = n
+    }
+    into.add(name, value)
+    return Result.Ok(true)
+}
+
+/// Sets a pseudo-field once.
+fn once(slot: *Option<String>, value: *String) -> Result<bool, HttpError> {
+    if slot.isSome() { return bad<bool>("repeated pseudo-field") }
+    if !isFieldText(value.asStr()) { return bad<bool>("control byte in a pseudo-field") }
+    *slot = Option.Some(value.clone())
+    return Result.Ok(true)
+}
+
+/// Appends `name: value`, joining `cookie` fields into one (section 8.2.3).
+fn joinCookies(headers: *Headers) {
+    if headers.count("cookie") < 2 { return }
+    local all = String()
+    for field in headers.items {
+        if !field.name.equals("cookie") { continue }
+        if all.length() > 0 { all.append("; ") }
+        all.append(&field.value)
+    }
+    headers.set("cookie", &all)
+}
+
+/// The request of a head block. `extended` says whether this end allowed `:protocol`. `lengthOut` gets the `content-length`.
+export fn requestHead(fields: *Headers, extended: bool, lengthOut: *Option<u64>) -> Result<Request, HttpError> {
+    local method: Option<String> = Option.None
+    local scheme: Option<String> = Option.None
+    local path: Option<String> = Option.None
+    local authority: Option<String> = Option.None
+    local protocol: Option<String> = Option.None
+    local headers = Headers()
+    local length: Option<u64> = Option.None
+    for field in fields.items {
+        local name = field.name.asStr()
+        if name.len > 0 && name[0] == b':' {
+            if headers.length() > 0 { return bad<Request>("pseudo-field after a field") }
+            switch name {
+                case ":method" { once(&method, &field.value)? }
+                case ":scheme" { once(&scheme, &field.value)? }
+                case ":path" { once(&path, &field.value)? }
+                case ":authority" { once(&authority, &field.value)? }
+                case ":protocol" { once(&protocol, &field.value)? }
+                default { return bad<Request>("unknown pseudo-field") }
+            }
+        } else {
+            take(field, &headers, &length)?
+        }
+    }
+    if method.isNone() { return bad<Request>("no :method") }
+    local parsed = Method.parse(&method.unwrap())
+    if parsed.isNone() { return bad<Request>("invalid :method") }
+    local request = Request(parsed.unwrap(), "")
+    request.version = Version.Http2
+    local connect = methodText(&request.method) == "CONNECT"
+    if protocol.isSome() && (!connect || !extended) { return bad<Request>(":protocol was not allowed") }
+
+    if headers.count("host") > 1 { return bad<Request>("more than one host") }
+    local hasHost = headers.has("host")
+    local host = headers.get("host").unwrapOr(String())
+    local named = authority.isSome()
+    local where_ = authority.unwrapOr(String())
+    if named && hasHost && !host.equalsIgnoreCase(where_.asStr()) { return bad<Request>("host differs from :authority") }
+    if !named { where_ = host }
+    if where_.length() > 0 && parseAuthority(where_.asStr()).isNone() { return bad<Request>("invalid authority") }
+
+    if connect && protocol.isNone() {
+        if scheme.isSome() || path.isSome() { return bad<Request>("CONNECT with :scheme or :path") }
+        local read = parseAuthority(where_.asStr())
+        if !named || read.isNone() { return bad<Request>("CONNECT needs host:port") }
+        local parts = read.unwrap()
+        if parts.port.unwrapOr(0) == 0 { return bad<Request>("CONNECT needs host:port") }
+        request.target = where_.clone()
+        request.authority = where_
+    } else {
+        if scheme.isNone() || path.isNone() { return bad<Request>("no :scheme or :path") }
+        request.scheme = scheme.unwrap()
+        request.target = path.unwrap()
+        local target = request.target.asStr()
+        local asterisk = target == "*" && methodText(&request.method) == "OPTIONS"
+        if !asterisk && (target.len == 0 || target[0] != b'/') { return bad<Request>("invalid :path") }
+        for b in target {
+            if b <= 32 || b >= 127 { return bad<Request>("invalid :path") }
+        }
+        if (request.scheme.equals("http") || request.scheme.equals("https")) && where_.length() == 0 {
+            return bad<Request>("no authority")
+        }
+        if protocol.isSome() && !named { return bad<Request>("extended CONNECT needs :authority") }
+        request.authority = where_
+    }
+    joinCookies(&headers)
+    request.headers = headers
+    if protocol.isSome() { request.protocol = protocol.unwrap() }
+    *lengthOut = length
+    return Result.Ok(request)
+}
+
+/// The response of a head block.
+export fn responseHead(fields: *Headers, lengthOut: *Option<u64>) -> Result<Response, HttpError> {
+    local status: Option<String> = Option.None
+    local headers = Headers()
+    local length: Option<u64> = Option.None
+    for field in fields.items {
+        local name = field.name.asStr()
+        if name.len > 0 && name[0] == b':' {
+            if headers.length() > 0 || name != ":status" { return bad<Response>("misplaced or unknown pseudo-field") }
+            once(&status, &field.value)?
+        } else {
+            take(field, &headers, &length)?
+        }
+    }
+    if status.isNone() { return bad<Response>("no :status") }
+    local text = status.unwrap()
+    local code = parseDecimal(text.asStr()).unwrapOr(0)
+    if text.length() != 3 || code < 100 || code == 101 { return bad<Response>("invalid :status") }
+    local response = Response(code as u16)
+    response.version = Version.Http2
+    response.headers = headers
+    *lengthOut = length
+    return Result.Ok(response)
+}
+
+/// Checks the trailer fields of a message.
+export fn trailerFields(fields: *Headers) -> Result<Headers, HttpError> {
+    local headers = Headers()
+    local length: Option<u64> = Option.None
+    for field in fields.items { take(field, &headers, &length)? }
+    return Result.Ok(headers)
+}
+
+/// Appends the fields of a caller in the form HTTP/2 sends them: lower case, without `host` when `:authority` stands for it.
+export fn addFields(headers: *Headers, into: *Headers, skipHost: bool) -> Result<bool, HttpError> {
+    for field in headers.items {
+        local lower = field.name.toLowerAscii()
+        local name = lower.asStr()
+        local value = trimOws(field.value.asStr())
+        if !isToken(name) { return Result.Err(refused("invalid field name")) }
+        if !isFieldText(value) { return Result.Err(refused("control byte in a field value")) }
+        if isConnectionField(name) { return Result.Err(refused("connection-specific field")) }
+        if name == "te" && value != "trailers" { return Result.Err(refused("te other than trailers")) }
+        if skipHost && name == "host" { continue }
+        into.add(name, value)
+    }
+    return Result.Ok(true)
+}
+
+/// The field list of a request.
+export fn requestFields(request: *Request) -> Result<Headers, HttpError> {
+    local protocol = &request.protocol
+    local method = methodText(&request.method)
+    if !isToken(method) { return Result.Err(refused("invalid method")) }
+    local authority = request.authority.length() > 0 ? request.authority.clone() : request.headers.get("host").unwrapOr(String())
+    if authority.length() > 0 && parseAuthority(authority.asStr()).isNone() { return Result.Err(refused("invalid authority")) }
+    local out = Headers()
+    out.add(":method", method)
+    local plain = method == "CONNECT" && protocol.length() == 0
+    if plain {
+        if authority.length() == 0 { return Result.Err(refused("CONNECT needs host:port")) }
+    } else {
+        local target = request.target.asStr()
+        if target.len == 0 || target[0] != b'/' && target != "*" { return Result.Err(refused("invalid request target")) }
+        for b in target {
+            if b <= 32 || b >= 127 { return Result.Err(refused("invalid request target")) }
+        }
+        out.add(":scheme", request.scheme.length() > 0 ? request.scheme.asStr() : "https")
+        out.add(":path", target)
+    }
+    if authority.length() > 0 { out.add(":authority", &authority) }
+    if protocol.length() > 0 {
+        if method != "CONNECT" || !isToken(protocol.asStr()) { return Result.Err(refused("invalid :protocol")) }
+        out.add(":protocol", protocol.asStr())
+    }
+    addFields(&request.headers, &out, true)?
+    return Result.Ok(out)
+}
+
+export fn responseFields(response: *Response) -> Result<Headers, HttpError> {
+    local status = response.status
+    if status < 100 || status > 999 || status == 101 { return Result.Err(refused("invalid status")) }
+    local out = Headers()
+    local text = format("{}", status as u64)
+    out.add(":status", &text)
+    addFields(&response.headers, &out, false)?
+    return Result.Ok(out)
+}
+
+from "std/str/fmtspec" import format
+
+#if test
+from "../error" import describe
+
+/// A list from "name=value" items joined by "|".
+fn list(text: str) -> Headers {
+    local out = Headers()
+    local all = String(text)
+    for item in all.split("|") {
+        if item.length() == 0 { continue }
+        local at = item.find("=") as usize
+        out.add(item.asStr()[0..at], item.asStr()[at + 1..item.length()])
+    }
+    return out
+}
+
+fn requestError(text: str, extended: bool) -> String {
+    local fields = list(text)
+    local length: Option<u64> = Option.None
+    local got = requestHead(&fields, extended, &length)
+    switch got {
+        case Result.Ok(_) { return String("ok") }
+        case Result.Err(e) { return describe(&e) }
+    }
+}
+
+const GET = ":method=GET|:scheme=https|:path=/a|:authority=h"
+
+@test fn aRequestIsReadFromItsPseudoFields() {
+    local fields = list(":method=POST|:scheme=https|:path=/a?b|:authority=h:1|cookie=a=1|cookie=b=2|content-length=4")
+    local length: Option<u64> = Option.None
+    local request = requestHead(&fields, false, &length).unwrap()
+    assert!(request.method.name().equals("POST") && request.target.equals("/a?b"))
+    assert!(request.authority.equals("h:1") && request.scheme.equals("https"))
+    assert!(request.headers.get("cookie").unwrap().equals("a=1; b=2"))
+    assert!(length.unwrapOr(0) == 4 && request.protocol.length() == 0)
+}
+
+@test fn aMalformedRequestIsRefused() {
+    assert!(requestError(GET, false).equals("ok"))
+    for extra in ["Upper=1", "connection=close", "keep-alive=1", "proxy-connection=x", "transfer-encoding=chunked", "upgrade=h2c",
+        "te=gzip", "a b=1", "x=a\rb", "x=a\nb", "x=a\0b", "x= lead", "x=trail ", ":path=/b", ":status=200", "host=other",
+        "content-length=+1", "content-length=1|content-length=2"] {
+        local text = String(GET)
+        text.push(b'|')
+        text.append(*extra)
+        assert!(!requestError(text.asStr(), false).equals("ok"))
+    }
+    for text in [":scheme=https|:path=/|:authority=h", ":method=GET|:path=/|:authority=h", ":method=GET|:scheme=https|:authority=h",
+        ":method=GET|:scheme=https|:path=|:authority=h", ":method=GET|:scheme=https|:path=a|:authority=h",
+        ":method=GET|:scheme=https|:path=*|:authority=h", ":method=GET|:scheme=https|:path=/",
+        ":method=GET|:scheme=https|:path=/|:authority=u@h", "x=1|:method=GET|:scheme=https|:path=/|:authority=h",
+        ":method=CONNECT|:authority=h", ":method=CONNECT|:authority=h:1|:path=/"] {
+        assert!(!requestError(*text, false).equals("ok"))
+    }
+    assert!(requestError(":method=CONNECT|:authority=h:1", false).equals("ok"))
+    assert!(requestError(":method=OPTIONS|:scheme=https|:path=*|:authority=h", false).equals("ok"))
+    assert!(requestError(":method=GET|:scheme=https|:path=/|host=h", false).equals("ok"))
+}
+
+@test fn anExtendedConnectNeedsTheSetting() {
+    local text = ":method=CONNECT|:protocol=websocket|:scheme=https|:path=/chat|:authority=h"
+    assert!(requestError(text, true).equals("ok"))
+    assert!(requestError(text, false).equals("malformed message: :protocol was not allowed"))
+}
+
+@test fn aResponseHasOneStatus() {
+    local ok = list(":status=204|a=b")
+    local length: Option<u64> = Option.None
+    assert!(responseHead(&ok, &length).unwrap().status == 204)
+    for text in ["a=b", ":status=101", ":status=20", ":status=2000", ":status=abc", ":status=200|:status=200",
+        "a=b|:status=200", ":status=200|:path=/", ":status=200|connection=close"] {
+        local fields = list(*text)
+        assert!(responseHead(&fields, &length).isErr())
+    }
+}
+
+@test fn theFieldsOfACallerAreSentInLowerCase() {
+    local request = Request(Method.Get, "/x")
+    request.authority.append("h")
+    request.headers.add("Host", "h")
+    request.headers.add("Accept", " a ")
+    local fields = requestFields(&request).unwrap()
+    assert!(fields.length() == 5 && fields.get("accept").unwrap().equals("a") && fields.count("host") == 0)
+    for pair in [("Connection", "close"), ("Upgrade", "x"), ("X", "a\r\nb"), ("a b", "1")] {
+        local (name, value) = *pair
+        local bad_ = Request(Method.Get, "/")
+        bad_.authority.append("h")
+        bad_.headers.add(name, value)
+        assert!(requestFields(&bad_).isErr())
+    }
+    assert!(responseFields(&Response(101)).isErr())
+}
+#endif

@@ -15,5 +15,7 @@ export { CacheControl, parseCacheControl } from "semantics/cache"
 export { Limits } from "h1/read"
 export { ClientConnection } from "h1/client"
 export { ServerConnection } from "h1/server"
-// HPACK is not public. It is imported so that its tests run until the HTTP/2 connections use it.
-from "h2/hpack/codec" import HpackDecoder, HpackEncoder
+export { Http2Connection, Http2Role, Http2Limits } from "h2/connection"
+export { H2Event } from "h2/state"
+export { H2Tunnel, h2Tunnel } from "h2/tunnel"
+export { NO_ERROR, PROTOCOL_ERROR, INTERNAL_ERROR, REFUSED_STREAM, CANCEL, ENHANCE_YOUR_CALM } from "h2/frame"

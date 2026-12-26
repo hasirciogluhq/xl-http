@@ -1,0 +1,96 @@
+// What an HTTP/2 connection keeps of one stream, and what it tells its caller.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "../headers" import Headers
+from "../message" import Request, Response
+
+/// What happened on a connection. The number is the stream.
+export enum H2Event {
+    /// A server has a request: `takeRequest`.
+    Request(u32)
+    /// A client has the final response: `takeResponse`.
+    Response(u32)
+    /// A client got a 1xx response with this status.
+    Informational(u32, u16)
+    /// Body bytes wait for `read`.
+    Body(u32)
+    /// Trailer fields wait for `trailers`.
+    Trailers(u32)
+    /// The peer's side of the stream is complete.
+    End(u32)
+    /// The stream is over before its end, with this error code. Code 7 means the peer did nothing with the request.
+    Reset(u32, u64)
+    /// The peer takes no new streams: the last one it may have handled, and why.
+    GoAway(u32, u64)
+}
+
+export class StreamState {
+    id: u32
+    localClosed: bool           // END_STREAM was sent
+    remoteClosed: bool          // END_STREAM was received
+    sendWindow: i64
+    receiveWindow: i64          // what the peer may still send
+    consumed: i64               // read by the caller and not yet given back
+    received: String            // body bytes, from `taken` on not read
+    taken: usize
+    total: u64                  // body bytes received
+    length: Option<u64>         // `content-length` of the peer
+    pending: String             // body bytes the windows did not let out, from `sent` on
+    sent: usize
+    endPending: bool            // END_STREAM follows the pending bytes
+    trailersOut: Vec<Headers>   // none or one, to follow the pending bytes
+    trailersIn: Vec<Headers>    // none or one
+    requests: Vec<Request>      // none or one, until taken
+    responses: Vec<Response>    // none or one, until taken
+    headSent: bool              // the final response, or the request
+    headReceived: bool
+    headRequest: bool           // the request was HEAD
+    tunnel: bool                // CONNECT: the two directions end on their own
+    noBody: bool                // the response under way carries none
+    interim: u32                // 1xx responses received
+    quiet: bool                 // read through a tunnel: no `Body` or `End` events
+    urgency: u8                 // RFC 9218: 0 first, 7 last
+    incremental: bool
+
+    fn init(self, id: u32, sendWindow: i64, receiveWindow: i64) {
+        self.id = id
+        self.localClosed = false
+        self.remoteClosed = false
+        self.sendWindow = sendWindow
+        self.receiveWindow = receiveWindow
+        self.consumed = 0
+        self.received = String()
+        self.taken = 0
+        self.total = 0
+        self.length = Option.None
+        self.pending = String()
+        self.sent = 0
+        self.endPending = false
+        self.trailersOut = Vec<Headers>()
+        self.trailersIn = Vec<Headers>()
+        self.requests = Vec<Request>()
+        self.responses = Vec<Response>()
+        self.headSent = false
+        self.headReceived = false
+        self.headRequest = false
+        self.tunnel = false
+        self.noBody = false
+        self.interim = 0
+        self.quiet = false
+        self.urgency = 3
+        self.incremental = false
+    }
+
+    fn unread(self) -> usize { return self.received.length() - self.taken }
+
+    fn queued(self) -> usize { return self.pending.length() - self.sent }
+
+    fn closed(self) -> bool { return self.localClosed && self.remoteClosed }
+
+    /// Closed both ways, with nothing left for the caller to take.
+    fn spent(self) -> bool {
+        return self.closed() && self.unread() == 0 && self.requests.isEmpty() && self.responses.isEmpty() &&
+            self.trailersIn.isEmpty()
+    }
+}

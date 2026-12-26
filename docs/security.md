@@ -1,7 +1,7 @@
 # Security
 
-What xl-http does against known attacks on HTTP/1.1, and the test that shows it. The list holds the attacks that were looked
-up; it does not cover every advisory. HTTP/2 and HTTP/3 are not implemented yet.
+What xl-http does against known attacks on HTTP/1.1 and HTTP/2, and the test that shows it. The list holds the attacks that
+were looked up; it does not cover every advisory. HTTP/3 is not implemented yet.
 
 The package opens no socket and keeps no time. A slow or silent peer is stopped by the stream of the caller: give reads and
 writes a timeout and return it as `Err`.
@@ -33,6 +33,28 @@ writes a timeout and return it as `Err`.
 | Huge heads, many fields, endless lines | yes | `maxLine`, `maxHeaders`, `maxHead` | `eachLimitOfAHeadHolds`, `aLineWithoutEndDoesNotFillTheMemory` (h1/read) |
 | Huge bodies | yes | `maxBody` (1 MiB on a server) and the `max` of `readAll` | `aBodyStaysWithinItsLimit`, `readAllStopsAtItsMaximum` (h1/read) |
 | Hop-by-hop fields removed by a proxy (CVE-2022-31813) | no | xl-http is not a proxy | |
+
+## HTTP/2 and HPACK
+
+| Attack or advisory | Applies | Defence | Test (file in `src`) |
+| --- | --- | --- | --- |
+| Rapid reset (CVE-2023-44487) | yes | streams that end in a reset are counted; past `maxResets` the connection ends with `ENHANCE_YOUR_CALM` | `rapidResetEndsTheConnection` (h2/connection) |
+| MadeYouReset (CVE-2025-8671) | yes | resets this end is made to send count the same way | `resetsTheServerIsMadeToSendEndTheConnection` (h2/connection) |
+| CONTINUATION flood (CVE-2024-27316, CVE-2023-45288) | yes | at most 32 CONTINUATION frames and `maxHeaderList` bytes to a block | `anEndlessHeaderBlockEndsTheConnection` (h2/connection) |
+| HPACK bomb (CVE-2016-6581) and uncounted cookie bytes (CVE-2026-47774) | yes | every decoded field counts toward `maxHeaderList`, repeated table references included, before cookies are joined | `aHeaderListOverTheLimitEndsTheConnection` (h2/connection), `aListOverItsLimitStops` (h2/hpack/codec) |
+| Large headers or queued bodies held by a shut window (CVE-2026-49975, CVE-2019-9517) | yes | `maxStreams`, `maxHeaderList` per stream, and `maxQueued` for all streams together | `whatWaitsForClosedWindowsIsBoundedOverAllStreams`, `streamsOverTheLimitAreRefused` (h2/connection) |
+| Ping, settings, empty frame and priority floods (CVE-2019-9512, 9515, 9518) | yes | at most `maxIdleFrames` frames in a row that carry nothing; replies are written before the next frame is read | `floodsOfEmptyFramesEndTheConnection` (h2/connection) |
+| Empty header names (CVE-2019-9516) | yes | a name must be a token | `aMalformedRequestIsRefused` (h2/fields) |
+| Priority tree churn (CVE-2019-9513) | no | there is no priority tree | |
+| Data dribble (CVE-2019-9511) | partly | what waits is bounded by `maxQueued`; small windows still cost many small frames | `whatWaitsForClosedWindowsIsBoundedOverAllStreams` (h2/connection) |
+| Window overflow | yes | `FLOW_CONTROL_ERROR` | `windowsDoNotOverflow` (h2/connection) |
+| Frames against the stream state | yes | connection or stream error; frames for a stream the peer reset are not dropped silently | `framesAgainstTheStreamStateEndTheConnection`, `framesOnAClosedStreamAreNotSilentlyDropped` (h2/connection) |
+| Smuggling into HTTP/1.1 by CR, LF, NUL, upper case, connection fields or a second `Host` | yes | the request is malformed and its stream reset | `aMalformedRequestIsRefused` (h2/fields) |
+| A body that differs from `content-length` | yes | the stream is reset | `aBodyThatDiffersFromItsLengthResetsTheStream` (h2/connection) |
+| Server push | yes | disabled in the settings; a `PUSH_PROMISE` ends the connection; a server sends none | `pushIsRefused` (h2/connection) |
+| Secrets learned from header compression | yes | `authorization`, `cookie` and their kin are never put in the table | `aSensitiveFieldEntersNoTable` (h2/hpack/codec) |
+
+A stream that stalls without a frame is not noticed: put a timeout on the stream and `reset` what waits too long.
 
 ## Semantics helpers
 

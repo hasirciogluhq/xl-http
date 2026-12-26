@@ -1,0 +1,1573 @@
+// An HTTP/2 connection, client or server, over a byte stream (RFC 9113). One thread drives it: `next` reads frames and gives
+// events, the other calls send. Limits against floods of cheap frames are part of it.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/str/fmtspec" import format
+from "std/testing/assert" import assert
+from "../error" import HttpError, broken, refused, describe
+from "../stream" import ByteStream, Wire
+from "../headers" import Headers
+from "../method" import Method, methodText
+from "../message" import Request, Response
+from "frame"
+    import Frame, Content, HEADER_SIZE, DEFAULT_FRAME_SIZE, LARGEST_FRAME_SIZE, PREFACE, DATA, HEADERS, PRIORITY, RST_STREAM,
+    SETTINGS, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION, PRIORITY_UPDATE, END_STREAM, ACK, END_HEADERS, HAS_PRIORITY,
+    NO_ERROR, PROTOCOL_ERROR, FLOW_CONTROL_ERROR, STREAM_CLOSED, FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL,
+    COMPRESSION_ERROR, ENHANCE_YOUR_CALM, HEADER_TABLE_SIZE, ENABLE_PUSH, MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE,
+    MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE, ENABLE_CONNECT_PROTOCOL, NO_RFC7540_PRIORITIES, has, readNumber, writeNumber,
+    parseHeader, writeHeader, writeFrame, writeSetting, writeRstStream, writeWindowUpdate, writeGoAway, checkHeader,
+    contentOf, failure
+from "fields" import requestHead, responseHead, trailerFields, requestFields, responseFields, addFields
+from "hpack/codec" import HpackDecoder, HpackEncoder, isSensitive, TABLE_SIZE
+from "state" import StreamState, H2Event
+
+const LARGEST_WINDOW: i64 = 2147483647
+const DEFAULT_WINDOW: i64 = 65535
+const LAST_STREAM: u32 = 2147483647
+const MAX_CONTINUATIONS: usize = 32         // CONTINUATION frames of one header block
+const MAX_INTERIM: u32 = 16
+const RESET_MEMORY: usize = 1024            // stream numbers remembered as reset
+const PIECE: usize = 16384
+
+export enum Http2Role: u8 {
+    Client
+    Server
+}
+
+/// What this end allows. Set before the first call that sends.
+export struct Http2Limits {
+    maxStreams: u32             // open at once, as told to the peer
+    window: u32                 // body bytes of one stream under way
+    connectionWindow: u32       // of all streams together: the most that is buffered
+    maxHeaderList: usize
+    maxBody: u64                // of one stream
+    maxQueued: usize            // of `send` waiting for the peer's window
+    maxResets: u32              // streams that end in a reset before the connection does
+    maxIdleFrames: u32          // frames in a row that carry nothing: pings, settings, empty data
+    connectProtocol: bool       // a server takes extended CONNECT
+}
+
+export class Http2Connection {
+    limits: Http2Limits
+    role: Http2Role
+    wire: Wire
+    out: String                 // frames not yet written
+    encoder: HpackEncoder
+    decoder: HpackDecoder
+    streams: Vec<StreamState>
+    events: Vec<H2Event>
+    eventsRead: usize
+    started: bool
+    prefaceSeen: bool           // a server has read the preface
+    settingsSeen: bool          // the peer's first frame was read
+    dead: bool                  // a connection error or the end of the stream
+    nextStream: u32             // of this client
+    lastPeerStream: u32         // the highest stream the peer opened
+    sendWindow: i64
+    receiveWindow: i64
+    consumed: i64
+    peerWindow: i64             // of new streams
+    peerFrameSize: usize
+    peerStreams: u64            // how many this end may open
+    peerHeaderList: u64
+    peerConnectProtocol: bool
+    goAwayReceived: bool
+    goAwaySent: bool
+    acceptUpTo: u32             // streams above this are ignored after a GOAWAY
+    shutdownPing: bool          // the second GOAWAY follows the answer to the ping
+    block: String               // a header block under way
+    blockStream: u32            // 0: none
+    blockFlags: u8
+    blockFrames: usize
+    resets: u32
+    idleFrames: u32
+    resetIds: Vec<u32>          // reset by this end: frames still on their way are ignored
+    peerResetIds: Vec<u32>      // reset by the peer: more frames from it are its error
+
+    /// A connection over `stream`, which it borrows: the stream must outlive it. Whether HTTP/2 is spoken at all (ALPN "h2",
+    /// or prior knowledge without TLS) was settled by the caller.
+    fn init(self, stream: ByteStream, role: Http2Role) {
+        self.limits = Http2Limits {
+            maxStreams: 100,
+            window: 65535,
+            connectionWindow: 1048576,
+            maxHeaderList: 65536,
+            maxBody: role == Http2Role.Server ? 1048576 : 18446744073709551615,
+            maxQueued: 1048576,
+            maxResets: 200,
+            maxIdleFrames: 1000,
+            connectProtocol: false,
+        }
+        self.role = role
+        self.wire = Wire(stream)
+        self.out = String()
+        self.encoder = HpackEncoder(TABLE_SIZE)
+        self.decoder = HpackDecoder(TABLE_SIZE, 65536)
+        self.streams = Vec<StreamState>()
+        self.events = Vec<H2Event>()
+        self.eventsRead = 0
+        self.started = false
+        self.prefaceSeen = false
+        self.settingsSeen = false
+        self.dead = false
+        self.nextStream = 1
+        self.lastPeerStream = 0
+        self.sendWindow = DEFAULT_WINDOW
+        self.receiveWindow = DEFAULT_WINDOW
+        self.consumed = 0
+        self.peerWindow = DEFAULT_WINDOW
+        self.peerFrameSize = DEFAULT_FRAME_SIZE
+        self.peerStreams = 100
+        self.peerHeaderList = 18446744073709551615
+        self.peerConnectProtocol = false
+        self.goAwayReceived = false
+        self.goAwaySent = false
+        self.acceptUpTo = LAST_STREAM
+        self.shutdownPing = false
+        self.block = String()
+        self.blockStream = 0
+        self.blockFlags = 0
+        self.blockFrames = 0
+        self.resets = 0
+        self.idleFrames = 0
+        self.resetIds = Vec<u32>()
+        self.peerResetIds = Vec<u32>()
+    }
+
+    // ---- output ----
+
+    /// The preface of a client and the first SETTINGS.
+    fn start(self) {
+        if self.started { return }
+        self.started = true
+        local client = self.role == Http2Role.Client
+        if client { self.out.append(PREFACE) }
+        local settings = String()
+        if client { writeSetting(&settings, ENABLE_PUSH, 0) }
+        writeSetting(&settings, MAX_CONCURRENT_STREAMS, self.limits.maxStreams as u64)
+        writeSetting(&settings, INITIAL_WINDOW_SIZE, self.limits.window as u64)
+        writeSetting(&settings, MAX_HEADER_LIST_SIZE, self.limits.maxHeaderList as u64)
+        writeSetting(&settings, NO_RFC7540_PRIORITIES, 1)
+        if !client && self.limits.connectProtocol { writeSetting(&settings, ENABLE_CONNECT_PROTOCOL, 1) }
+        writeFrame(&self.out, SETTINGS, 0, 0, settings.asStr())
+        self.decoder.maxList = self.limits.maxHeaderList
+        if self.limits.connectionWindow as i64 > DEFAULT_WINDOW {
+            local more = self.limits.connectionWindow as i64 - DEFAULT_WINDOW
+            writeWindowUpdate(&self.out, 0, more as u64)
+            self.receiveWindow += more
+        }
+    }
+
+    /// Writes what is waiting. After an `Io` error the connection is over: part of a frame may be out.
+    fn flush(self) -> Result<bool, HttpError> {
+        self.start()
+        if self.out.length() == 0 { return Result.Ok(true) }
+        local sent = self.wire.send(self.out.asStr())
+        self.out.clear()
+        if sent.isErr() { self.dead = true }
+        return sent
+    }
+
+    /// Ends the connection for an error of the peer: GOAWAY with the code, as far as it can still be written.
+    fn fail(self, error: HttpError) -> HttpError {
+        switch error {
+            case HttpError.Protocol(code, what) {
+                if !self.dead {
+                    writeGoAway(&self.out, self.lastPeerStream, code)
+                    local ignored = self.flush()
+                    self.dead = true
+                }
+                return HttpError.Protocol(code, what.clone())
+            }
+            default { return error }
+        }
+    }
+
+    // ---- streams ----
+
+    fn indexOf(self, id: u32) -> Option<usize> {
+        for i in 0..self.streams.length() {
+            if self.streams.get(i).id == id { return Option.Some(i) }
+        }
+        return Option.None
+    }
+
+    fn openStreams(self) -> u64 {
+        local n: u64 = 0
+        for i in 0..self.streams.length() {
+            if !self.streams.get(i).closed() { n++ }
+        }
+        return n
+    }
+
+    /// Whether the stream was opened by either end; a frame on one that was not breaks the protocol.
+    fn wasOpened(self, id: u32) -> bool {
+        if id % 2 == 0 { return false }
+        if self.role == Http2Role.Client { return id < self.nextStream }
+        return id <= self.lastPeerStream || self.isAfterGoAway(id)
+    }
+
+    /// A stream a server no longer takes: what still comes for it is ignored.
+    fn isAfterGoAway(self, id: u32) -> bool { return self.role == Http2Role.Server && id > self.acceptUpTo }
+
+    fn wasReset(self, id: u32) -> bool { return self.resetIds.contains(&id) }
+
+    fn rememberReset(self, id: u32) { remember(&self.resetIds, id) }
+
+    /// Gives back `n` bytes of the connection window, in updates of half a window.
+    fn giveBack(self, n: i64) {
+        self.consumed += n
+        local whole = self.limits.connectionWindow as i64 > DEFAULT_WINDOW ? self.limits.connectionWindow as i64 : DEFAULT_WINDOW
+        if self.consumed >= whole / 2 {
+            writeWindowUpdate(&self.out, 0, self.consumed as u64)
+            self.receiveWindow += self.consumed
+            self.consumed = 0
+        }
+    }
+
+    /// Takes a stream out of the table; what it buffered goes back to the connection window.
+    fn drop_(self, index: usize) {
+        local stream = self.streams.remove(index)
+        self.giveBack(stream.unread() as i64)
+    }
+
+    /// Removes a stream that has nothing more to do.
+    fn release(self, id: u32) {
+        local at = self.indexOf(id)
+        if at.isNone() { return }
+        local index = at.unwrap()
+        if !self.streams.get(index).spent() { return }
+        self.drop_(index)
+        if self.resets > 0 { self.resets-- }
+    }
+
+    /// Counts a stream that ended in a reset: many of them are an attack that opens and drops requests, or makes this end
+    /// reset them (CVE-2023-44487, CVE-2025-8671).
+    fn countReset(self) -> Result<bool, HttpError> {
+        self.resets++
+        if self.resets > self.limits.maxResets { return failure<bool>(ENHANCE_YOUR_CALM, "too many reset streams") }
+        return Result.Ok(true)
+    }
+
+    /// Resets a stream for an error of the peer, and tells the caller when it knew the stream.
+    fn streamError(self, id: u32, code: u64) -> Result<bool, HttpError> {
+        writeRstStream(&self.out, id, code)
+        self.rememberReset(id)
+        local at = self.indexOf(id)
+        if at.isSome() {
+            self.drop_(at.unwrap())
+            self.events.push(H2Event.Reset(id, code))
+        }
+        return self.countReset()
+    }
+
+    // ---- input ----
+
+    /// Receives until `n` bytes are buffered; false when the stream ended first.
+    fn need(self, n: usize) -> Result<bool, HttpError> {
+        while self.wire.buffered() < n {
+            if self.wire.fill()? == 0 { return Result.Ok(false) }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Reads and handles one frame; false when the stream ended between two frames with no stream open. An `Io` error before
+    /// a whole frame came leaves the connection as it was.
+    fn step(self) -> Result<bool, HttpError> {
+        if self.dead { return Result.Err(HttpError.Unusable) }
+        self.flush()?
+        if self.role == Http2Role.Server && !self.prefaceSeen {
+            if !self.need(PREFACE.len)? { return self.ended() }
+            if self.wire.peek(PREFACE.len) != PREFACE {
+                return Result.Err(self.fail(HttpError.Protocol(PROTOCOL_ERROR, String("no connection preface"))))
+            }
+            self.wire.skip(PREFACE.len)
+            self.prefaceSeen = true
+        }
+        if !self.need(HEADER_SIZE)? { return self.ended() }
+        local frame = parseHeader(self.wire.peek(HEADER_SIZE))
+        local checked = checkHeader(frame, DEFAULT_FRAME_SIZE)
+        if checked.isErr() { return Result.Err(self.fail(checked.unwrapErr())) }
+        if !self.need(HEADER_SIZE + frame.length)? {
+            self.dead = true
+            return Result.Err(HttpError.Closed)
+        }
+        local whole = self.wire.peek(HEADER_SIZE + frame.length)
+        local handled = self.handle(frame, whole[HEADER_SIZE..whole.len])
+        self.wire.skip(HEADER_SIZE + frame.length)
+        if handled.isErr() { return Result.Err(self.fail(handled.unwrapErr())) }
+        self.flush()?
+        return Result.Ok(true)
+    }
+
+    fn ended(self) -> Result<bool, HttpError> {
+        self.dead = true
+        if self.wire.buffered() > 0 || self.openStreams() > 0 { return Result.Err(HttpError.Closed) }
+        return Result.Ok(false)
+    }
+
+    /// The next thing that happened. None when the peer ended the connection with no stream open.
+    fn next(self) -> Result<Option<H2Event>, HttpError> {
+        while self.eventsRead == self.events.length() {
+            self.events.clear()
+            self.eventsRead = 0
+            if self.dead { return Result.Ok(Option.None) }
+            if !self.step()? { return Result.Ok(Option.None) }
+        }
+        local event = *self.events.get(self.eventsRead)
+        self.eventsRead++
+        return Result.Ok(Option.Some(event))
+    }
+
+    fn idle(self) -> Result<bool, HttpError> {
+        self.idleFrames++
+        if self.idleFrames > self.limits.maxIdleFrames { return failure<bool>(ENHANCE_YOUR_CALM, "too many empty frames") }
+        return Result.Ok(true)
+    }
+
+    fn handle(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        if !self.settingsSeen {
+            if frame.kind != SETTINGS || has(frame.flags, ACK) { return failure<bool>(PROTOCOL_ERROR, "no SETTINGS first") }
+            self.settingsSeen = true
+        }
+        if self.blockStream != 0 && (frame.kind != CONTINUATION || frame.stream != self.blockStream) {
+            return failure<bool>(PROTOCOL_ERROR, "header block interrupted")
+        }
+        switch frame.kind {
+            case 0 { return self.onData(frame, payload) }
+            case 1 { return self.onHeaders(frame, payload) }
+            case 2 {
+                self.idle()?
+                if frame.length != 5 { return self.streamError(frame.stream, FRAME_SIZE_ERROR) }
+                return Result.Ok(true)
+            }
+            case 3 { return self.onReset(frame, payload) }
+            case 4 { return self.onSettings(frame, payload) }
+            case 6 {
+                self.idle()?
+                if has(frame.flags, ACK) { return self.onPingAck(payload) }
+                writeFrame(&self.out, PING, ACK, 0, payload)
+                return Result.Ok(true)
+            }
+            case 7 { return self.onGoAway(payload) }
+            case 8 { return self.onWindow(frame, payload) }
+            case 9 { return self.onContinuation(frame, payload) }
+            case 16 { return self.onPriority(frame, payload) }
+            default { return self.idle() }              // unknown types are ignored
+        }
+    }
+
+    fn onData(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        local content = contentOf(frame, payload)?
+        local whole = frame.length as i64
+        if whole > self.receiveWindow { return failure<bool>(FLOW_CONTROL_ERROR, "connection window exceeded") }
+        self.receiveWindow -= whole
+        local at = self.indexOf(frame.stream)
+        if at.isNone() {
+            if !self.wasOpened(frame.stream) { return failure<bool>(PROTOCOL_ERROR, "DATA on an idle stream") }
+            self.giveBack(whole)
+            // sent before the peer saw the reset or the GOAWAY
+            if self.wasReset(frame.stream) || self.isAfterGoAway(frame.stream) { return self.idle() }
+            return self.streamError(frame.stream, STREAM_CLOSED)
+        }
+        local stream = self.streams.get(at.unwrap())
+        if stream.remoteClosed { return failure<bool>(STREAM_CLOSED, "DATA after END_STREAM") }
+        if !stream.headReceived { return self.streamError(frame.stream, PROTOCOL_ERROR) }
+        if whole > stream.receiveWindow { return self.streamError(frame.stream, FLOW_CONTROL_ERROR) }
+        stream.receiveWindow -= whole
+        local n = content.end - content.first
+        local end = has(frame.flags, END_STREAM)
+        stream.total += n as u64
+        if stream.total > self.limits.maxBody && !stream.tunnel { return self.streamError(frame.stream, CANCEL) }
+        if stream.length.isSome() {
+            local length = stream.length.unwrapOr(0)
+            if stream.total > length || end && stream.total != length { return self.streamError(frame.stream, PROTOCOL_ERROR) }
+        }
+        // padding is consumed at once
+        local padding = whole - n as i64
+        stream.consumed += padding
+        self.giveBack(padding)
+        if n == 0 && !end { return self.idle() }
+        self.idleFrames = 0
+        if n > 0 {
+            if stream.unread() == 0 {
+                stream.received.clear()
+                stream.taken = 0
+                if !stream.quiet { self.events.push(H2Event.Body(frame.stream)) }
+            }
+            stream.received.append(payload[content.first..content.end])
+        }
+        if end {
+            stream.remoteClosed = true
+            if !stream.quiet { self.events.push(H2Event.End(frame.stream)) }
+            self.release(frame.stream)
+        }
+        return Result.Ok(true)
+    }
+
+    fn onHeaders(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        local content = contentOf(frame, payload)?
+        self.block.clear()
+        self.block.append(payload[content.first..content.end])
+        self.blockStream = frame.stream
+        self.blockFlags = frame.flags
+        self.blockFrames = 0
+        if has(frame.flags, END_HEADERS) { return self.onBlock() }
+        return Result.Ok(true)
+    }
+
+    fn onContinuation(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        if self.blockStream == 0 { return failure<bool>(PROTOCOL_ERROR, "CONTINUATION without HEADERS") }
+        // An endless header block costs the peer little (CVE-2024-27316 and the like).
+        self.blockFrames++
+        if self.blockFrames > MAX_CONTINUATIONS || self.block.length() + payload.len > self.limits.maxHeaderList {
+            return failure<bool>(ENHANCE_YOUR_CALM, "header block too large")
+        }
+        self.block.append(payload)
+        if has(frame.flags, END_HEADERS) { return self.onBlock() }
+        return Result.Ok(true)
+    }
+
+    fn onBlock(self) -> Result<bool, HttpError> {
+        local id = self.blockStream
+        local end = has(self.blockFlags, END_STREAM)
+        self.blockStream = 0
+        // Every block is decoded, also of a refused stream: both ends must build the same table.
+        local fields = Headers()
+        local decoded = self.decoder.decode(self.block.asStr(), &fields)
+        if decoded.isErr() {
+            local e = decoded.unwrapErr()
+            local code = COMPRESSION_ERROR
+            switch e {
+                case HttpError.HeadTooLarge { code = ENHANCE_YOUR_CALM }
+                default { }
+            }
+            local text = describe(&e)
+            return Result.Err(HttpError.Protocol(code, text))
+        }
+        self.idleFrames = 0
+        local at = self.indexOf(id)
+        if at.isSome() { return self.onLaterHeaders(at.unwrap(), &fields, end) }
+        if self.role == Http2Role.Client {
+            if !self.wasOpened(id) { return failure<bool>(PROTOCOL_ERROR, "HEADERS on an idle stream") }
+            return Result.Ok(true)                      // of a stream this end reset
+        }
+        if id % 2 == 0 { return failure<bool>(PROTOCOL_ERROR, "a client opens odd streams") }
+        if id <= self.lastPeerStream {
+            if self.wasReset(id) { return Result.Ok(true) }
+            return failure<bool>(STREAM_CLOSED, "HEADERS on a closed stream")
+        }
+        if id > self.acceptUpTo { return Result.Ok(true) }
+        self.lastPeerStream = id
+        if self.openStreams() >= self.limits.maxStreams as u64 { return self.streamError(id, REFUSED_STREAM) }
+        local length: Option<u64> = Option.None
+        local read = requestHead(&fields, self.limits.connectProtocol, &length)
+        if read.isErr() { return self.streamError(id, PROTOCOL_ERROR) }
+        local request = read.unwrap()
+        local stream = StreamState(id, self.peerWindow, self.limits.window as i64)
+        stream.headReceived = true
+        stream.length = length
+        stream.headRequest = methodText(&request.method) == "HEAD"
+        stream.tunnel = methodText(&request.method) == "CONNECT"
+        if end && length.unwrapOr(0) != 0 { return self.streamError(id, PROTOCOL_ERROR) }
+        stream.remoteClosed = end
+        local priority = request.headers.get("priority")
+        if priority.isSome() {
+            local value = priority.unwrap()
+            readPriority(value.asStr(), &stream.urgency, &stream.incremental)
+        }
+        stream.requests.push(request)
+        self.streams.push(stream)
+        self.events.push(H2Event.Request(id))
+        if end { self.events.push(H2Event.End(id)) }
+        return Result.Ok(true)
+    }
+
+    /// A response, or trailers.
+    fn onLaterHeaders(self, index: usize, fields: *Headers, end: bool) -> Result<bool, HttpError> {
+        local stream = self.streams.get(index)
+        local id = stream.id
+        if stream.remoteClosed { return failure<bool>(STREAM_CLOSED, "HEADERS after END_STREAM") }
+        if !stream.headReceived {
+            local length: Option<u64> = Option.None
+            local read = responseHead(fields, &length)
+            if read.isErr() { return self.streamError(id, PROTOCOL_ERROR) }
+            local response = read.unwrap()
+            local status = response.status
+            if status < 200 {
+                stream.interim++
+                if end || stream.interim > MAX_INTERIM { return self.streamError(id, PROTOCOL_ERROR) }
+                self.events.push(H2Event.Informational(id, status))
+                return Result.Ok(true)
+            }
+            stream.headReceived = true
+            local tunnel = stream.tunnel && status < 300
+            local bodyless = stream.headRequest || status == 204 || status == 304
+            stream.tunnel = tunnel
+            if !tunnel { stream.length = bodyless ? Option.Some(0) : length }
+            if end && stream.length.unwrapOr(0) != 0 { return self.streamError(id, PROTOCOL_ERROR) }
+            stream.responses.push(response)
+            self.events.push(H2Event.Response(id))
+        } else {
+            if !end { return self.streamError(id, PROTOCOL_ERROR) }
+            local trailers = trailerFields(fields)
+            if trailers.isErr() || stream.length.isSome() && stream.total != stream.length.unwrapOr(0) {
+                return self.streamError(id, PROTOCOL_ERROR)
+            }
+            stream.trailersIn.push(trailers.unwrap())
+            self.events.push(H2Event.Trailers(id))
+        }
+        if end {
+            stream.remoteClosed = true
+            self.events.push(H2Event.End(id))
+        }
+        return Result.Ok(true)
+    }
+
+    fn onReset(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        if !self.wasOpened(frame.stream) { return failure<bool>(PROTOCOL_ERROR, "RST_STREAM on an idle stream") }
+        local at = self.indexOf(frame.stream)
+        if at.isNone() { return self.idle() }
+        local index = at.unwrap()
+        local code = readNumber(payload, 0, 4)
+        // A server that answered early asks only for the rest of the request to stop: the response stays (section 8.1).
+        if self.role == Http2Role.Client && code == NO_ERROR && self.streams.get(index).remoteClosed {
+            local stream = self.streams.get(index)
+            stream.pending.clear()
+            stream.sent = 0
+            stream.endPending = false
+            stream.localClosed = true
+            self.rememberReset(frame.stream)
+            self.release(frame.stream)
+            return Result.Ok(true)
+        }
+        self.drop_(index)
+        remember(&self.peerResetIds, frame.stream)
+        self.events.push(H2Event.Reset(frame.stream, code))
+        if self.role == Http2Role.Server { return self.countReset() }
+        return Result.Ok(true)
+    }
+
+    fn onSettings(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        self.idle()?
+        if has(frame.flags, ACK) { return Result.Ok(true) }
+        local at: usize = 0
+        while at < payload.len {
+            local id = readNumber(payload, at, 2) as u16
+            local value = readNumber(payload, at + 2, 4)
+            at += 6
+            switch id {
+                case 1 { self.encoder.setCapacity(value) }
+                case 2 {
+                    if value > 1 || value == 1 && self.role == Http2Role.Client {
+                        return failure<bool>(PROTOCOL_ERROR, "invalid ENABLE_PUSH")
+                    }
+                }
+                case 3 { self.peerStreams = value }
+                case 4 {
+                    if value > LARGEST_WINDOW as u64 { return failure<bool>(FLOW_CONTROL_ERROR, "window setting too large") }
+                    local change = value as i64 - self.peerWindow
+                    self.peerWindow = value as i64
+                    for i in 0..self.streams.length() {
+                        local stream = self.streams.get(i)
+                        stream.sendWindow += change
+                        if stream.sendWindow > LARGEST_WINDOW { return failure<bool>(FLOW_CONTROL_ERROR, "window overflow") }
+                    }
+                }
+                case 5 {
+                    if value < DEFAULT_FRAME_SIZE as u64 || value > LARGEST_FRAME_SIZE as u64 {
+                        return failure<bool>(PROTOCOL_ERROR, "invalid MAX_FRAME_SIZE")
+                    }
+                    self.peerFrameSize = value as usize
+                }
+                case 6 { self.peerHeaderList = value }
+                case 8 {
+                    if value > 1 || value == 0 && self.peerConnectProtocol {
+                        return failure<bool>(PROTOCOL_ERROR, "invalid ENABLE_CONNECT_PROTOCOL")
+                    }
+                    self.peerConnectProtocol = value == 1
+                }
+                default { }
+            }
+        }
+        writeFrame(&self.out, SETTINGS, ACK, 0, "")
+        self.pump()
+        return Result.Ok(true)
+    }
+
+    fn onPingAck(self, payload: str) -> Result<bool, HttpError> {
+        if self.shutdownPing && payload == "shutdown" {
+            self.shutdownPing = false
+            self.acceptUpTo = self.lastPeerStream
+            writeGoAway(&self.out, self.lastPeerStream, NO_ERROR)
+        }
+        return Result.Ok(true)
+    }
+
+    fn onGoAway(self, payload: str) -> Result<bool, HttpError> {
+        local last = (readNumber(payload, 0, 4) & 0x7fffffff) as u32
+        local code = readNumber(payload, 4, 4)
+        self.goAwayReceived = true
+        self.events.push(H2Event.GoAway(last, code))
+        if self.role == Http2Role.Client {
+            // Streams above the last one were not looked at.
+            local i: usize = 0
+            while i < self.streams.length() {
+                local id = self.streams.get(i).id
+                if id > last {
+                    self.drop_(i)
+                    self.rememberReset(id)
+                    self.events.push(H2Event.Reset(id, REFUSED_STREAM))
+                } else {
+                    i++
+                }
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    fn onWindow(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        local add = (readNumber(payload, 0, 4) & 0x7fffffff) as i64
+        if frame.stream == 0 {
+            if add == 0 { return failure<bool>(PROTOCOL_ERROR, "empty window update") }
+            self.sendWindow += add
+            if self.sendWindow > LARGEST_WINDOW { return failure<bool>(FLOW_CONTROL_ERROR, "window overflow") }
+        } else {
+            local at = self.indexOf(frame.stream)
+            if at.isNone() {
+                if !self.wasOpened(frame.stream) { return failure<bool>(PROTOCOL_ERROR, "WINDOW_UPDATE on an idle stream") }
+                return self.idle()
+            }
+            if add == 0 { return self.streamError(frame.stream, PROTOCOL_ERROR) }
+            local stream = self.streams.get(at.unwrap())
+            stream.sendWindow += add
+            if stream.sendWindow > LARGEST_WINDOW { return self.streamError(frame.stream, FLOW_CONTROL_ERROR) }
+        }
+        self.pump()
+        return Result.Ok(true)
+    }
+
+    fn onPriority(self, frame: Frame, payload: str) -> Result<bool, HttpError> {
+        self.idle()?
+        if self.role == Http2Role.Client || frame.stream != 0 || payload.len < 4 {
+            return failure<bool>(PROTOCOL_ERROR, "invalid PRIORITY_UPDATE")
+        }
+        local id = (readNumber(payload, 0, 4) & 0x7fffffff) as u32
+        if id == 0 { return failure<bool>(PROTOCOL_ERROR, "PRIORITY_UPDATE of stream 0") }
+        local at = self.indexOf(id)
+        if at.isSome() {
+            local stream = self.streams.get(at.unwrap())
+            readPriority(payload[4..payload.len], &stream.urgency, &stream.incremental)
+        }
+        return Result.Ok(true)
+    }
+
+    // ---- sending ----
+
+    /// The header block of `fields` in a HEADERS frame and as many CONTINUATION frames as needed.
+    fn writeBlock(self, id: u32, fields: *Headers, end: bool) -> Result<bool, HttpError> {
+        local size: u64 = 0
+        for field in fields.items { size += (field.name.length() + field.value.length() + 32) as u64 }
+        if size > self.peerHeaderList { return Result.Err(refused("the header list is over the peer's limit")) }
+        local block = String()
+        self.encoder.begin(&block)
+        for field in fields.items {
+            self.encoder.field(field.name.asStr(), field.value.asStr(), isSensitive(field.name.asStr()), &block)
+        }
+        local data = block.asStr()
+        local done: usize = 0
+        local kind = HEADERS
+        while true {
+            local left = data.len - done
+            local n = left < self.peerFrameSize ? left : self.peerFrameSize
+            local flags: u8 = n == left ? END_HEADERS : 0
+            if kind == HEADERS && end { flags |= END_STREAM }
+            writeFrame(&self.out, kind, flags, id, data[done..done + n])
+            done += n
+            kind = CONTINUATION
+            if done == data.len { break }
+        }
+        return Result.Ok(true)
+    }
+
+    /// One frame of the pending bytes of a stream, or its end; false when nothing could go.
+    fn pumpOne(self, index: usize) -> bool {
+        local stream = self.streams.get(index)
+        if stream.localClosed || !stream.headSent { return false }
+        local left = stream.queued()
+        if left > 0 {
+            local room = stream.sendWindow < self.sendWindow ? stream.sendWindow : self.sendWindow
+            if room <= 0 { return false }
+            local n = left < self.peerFrameSize ? left : self.peerFrameSize
+            if n as i64 > room { n = room as usize }
+            local last = n == left && stream.endPending && stream.trailersOut.isEmpty()
+            writeFrame(&self.out, DATA, last ? END_STREAM : 0, stream.id, stream.pending.asStr()[stream.sent..stream.sent + n])
+            stream.sent += n
+            stream.sendWindow -= n as i64
+            self.sendWindow -= n as i64
+            if stream.sent == stream.pending.length() {
+                stream.pending.clear()
+                stream.sent = 0
+            }
+            if last { stream.localClosed = true }
+            return true
+        }
+        if !stream.endPending { return false }
+        if stream.trailersOut.isEmpty() {
+            writeFrame(&self.out, DATA, END_STREAM, stream.id, "")
+        } else {
+            local trailers = stream.trailersOut.pop()
+            local written = self.writeBlock(stream.id, &trailers, true)     // checked when they were given
+        }
+        stream.localClosed = true
+        return true
+    }
+
+    /// Sends what the windows allow: the most urgent streams first, a frame each in turn (RFC 9218).
+    fn pump(self) {
+        for urgency in 0..8 {
+            local moved = true
+            while moved {
+                moved = false
+                for i in 0..self.streams.length() {
+                    if self.streams.get(i).urgency as i32 == urgency && self.pumpOne(i) { moved = true }
+                }
+            }
+        }
+        local i: usize = 0
+        while i < self.streams.length() {
+            local stream = self.streams.get(i)
+            local id = stream.id
+            // A server that answered without reading the whole request asks the client to stop (section 8.1).
+            if self.role == Http2Role.Server && stream.localClosed && !stream.remoteClosed && !stream.tunnel &&
+                stream.requests.isEmpty() {
+                writeRstStream(&self.out, id, NO_ERROR)
+                self.rememberReset(id)
+                self.drop_(i)
+                continue
+            }
+            if stream.spent() {
+                self.release(id)
+                continue
+            }
+            i++
+        }
+    }
+
+    fn findOpen(self, id: u32) -> Result<usize, HttpError> {
+        if self.dead { return Result.Err(HttpError.Unusable) }
+        local at = self.indexOf(id)
+        if at.isNone() { return Result.Err(HttpError.Unusable) }
+        return Result.Ok(at.unwrap())
+    }
+
+    /// Opens a stream with a request and gives its number; `end` says that it has no body. `request.authority` or a `Host`
+    /// field names the server.
+    ///
+    /// An extended CONNECT (RFC 8441) is a request with `Method.Connect` and `request.protocol` set. It needs the server's
+    /// setting: read events until `allowsConnectProtocol`. After a 2xx `Response` event and `takeResponse`, `h2Tunnel` gives
+    /// the stream. The body of a CONNECT stays open, whatever `end` says.
+    fn request(self, request: *Request, end: bool) -> Result<u32, HttpError> {
+        if self.role != Http2Role.Client { return Result.Err(refused("only a client opens streams")) }
+        if request.protocol.length() > 0 && !self.peerConnectProtocol {
+            return Result.Err(refused("the server did not enable extended CONNECT"))
+        }
+        if self.dead || self.goAwayReceived || self.goAwaySent || self.nextStream > LAST_STREAM { return Result.Err(HttpError.Unusable) }
+        if self.openStreams() >= self.peerStreams { return Result.Err(refused("too many open streams")) }
+        local fields = requestFields(request)?
+        self.start()
+        local id = self.nextStream
+        local connect = methodText(&request.method) == "CONNECT"
+        self.writeBlock(id, &fields, end && !connect)?
+        self.nextStream += 2
+        local stream = StreamState(id, self.peerWindow, self.limits.window as i64)
+        stream.headSent = true
+        stream.headRequest = methodText(&request.method) == "HEAD"
+        stream.tunnel = connect
+        stream.localClosed = end && !connect
+        self.streams.push(stream)
+        self.flush()?
+        return Result.Ok(id)
+    }
+
+    /// Sends the response to the request of a stream; `end` says that it has no body. A 1xx response may come before the
+    /// final one.
+    fn respond(self, id: u32, response: *Response, end: bool) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        local stream = self.streams.get(at)
+        if self.role != Http2Role.Server || stream.headSent { return Result.Err(refused("no request to answer")) }
+        local status = response.status
+        local fields = responseFields(response)?
+        if status < 200 {
+            if end { return Result.Err(refused("an interim response ends nothing")) }
+            self.writeBlock(id, &fields, false)?
+            return self.flush()
+        }
+        local tunnel = stream.tunnel && status < 300
+        local bodyless = stream.headRequest || status == 204 || status == 304
+        local ends = end || bodyless
+        self.writeBlock(id, &fields, ends)?
+        stream.tunnel = tunnel
+        stream.headSent = true
+        stream.noBody = bodyless
+        stream.localClosed = ends
+        self.pump()
+        return self.flush()
+    }
+
+    /// How many more bytes `send` takes for a stream before the peer must give room. The bound is for all streams together,
+    /// so a peer that holds its windows shut cannot make this end keep more than `maxQueued`.
+    fn sendRoom(self, id: u32) -> usize {
+        if self.indexOf(id).isNone() { return 0 }
+        local queued: usize = 0
+        for i in 0..self.streams.length() { queued += self.streams.get(i).queued() }
+        return queued < self.limits.maxQueued ? self.limits.maxQueued - queued : 0
+    }
+
+    /// Sends body bytes. What the peer's window does not let out waits and goes as `next` reads its updates.
+    fn send(self, id: u32, data: *String, end: bool) -> Result<bool, HttpError> { return self.send(id, data.asStr(), end) }
+
+    /// The same for a literal.
+    fn send(self, id: u32, data: str, end: bool) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        local stream = self.streams.get(at)
+        if stream.noBody { return Result.Ok(true) }
+        if !stream.headSent || stream.localClosed || stream.endPending { return Result.Err(refused("the stream takes no body")) }
+        if data.len > self.sendRoom(id) { return Result.Err(refused("too much is waiting for the peer's window")) }
+        stream.pending.append(data)
+        stream.endPending = end
+        self.pump()
+        return self.flush()
+    }
+
+    /// Ends the body of a stream with trailer fields.
+    fn sendTrailers(self, id: u32, trailers: *Headers) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        local stream = self.streams.get(at)
+        if !stream.headSent || stream.localClosed || stream.endPending { return Result.Err(refused("the stream takes no trailers")) }
+        local fields = Headers()
+        addFields(trailers, &fields, false)?
+        stream.trailersOut.push(fields)
+        stream.endPending = true
+        self.pump()
+        return self.flush()
+    }
+
+    /// Ends a stream at once; `CANCEL` when the answer is no longer wanted.
+    fn reset(self, id: u32, code: u64) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        writeRstStream(&self.out, id, code)
+        self.rememberReset(id)
+        self.drop_(at)
+        return self.flush()
+    }
+
+    /// Takes no new streams and lets the open ones finish. A server says so twice, a ping apart, so that requests already on
+    /// their way are not lost (section 6.8).
+    fn shutdown(self) -> Result<bool, HttpError> {
+        if self.dead || self.goAwaySent { return Result.Err(HttpError.Unusable) }
+        self.start()
+        self.goAwaySent = true
+        if self.role == Http2Role.Server {
+            writeGoAway(&self.out, LAST_STREAM, NO_ERROR)
+            writeFrame(&self.out, PING, 0, 0, "shutdown")
+            self.shutdownPing = true
+        } else {
+            writeGoAway(&self.out, 0, NO_ERROR)
+        }
+        return self.flush()
+    }
+
+    /// Tells the server how urgent a response is: 0 first to 7 last, and whether parts of it are useful (RFC 9218).
+    fn prioritize(self, id: u32, urgency: u8, incremental: bool) -> Result<bool, HttpError> {
+        local at = self.findOpen(id)?
+        if self.role != Http2Role.Client || urgency > 7 { return Result.Err(refused("no priority to send")) }
+        local value = format("u={}", urgency as u64)
+        if incremental { value.append(", i") }
+        writeHeader(&self.out, 4 + value.length(), PRIORITY_UPDATE, 0, 0)
+        writeNumber(&self.out, id as u64, 4)
+        self.out.append(&value)
+        return self.flush()
+    }
+
+    // ---- what arrived ----
+
+    /// The request of a `Request` event, once.
+    fn takeRequest(self, id: u32) -> Option<Request> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Option.None }
+        local stream = self.streams.get(at.unwrap())
+        if stream.requests.isEmpty() { return Option.None }
+        local request = stream.requests.pop()
+        self.release(id)
+        return Option.Some(request)
+    }
+
+    /// The response of a `Response` event, once.
+    fn takeResponse(self, id: u32) -> Option<Response> {
+        local at = self.indexOf(id)
+        if at.isNone() { return Option.None }
+        local stream = self.streams.get(at.unwrap())
+        if stream.responses.isEmpty() { return Option.None }
+        local response = stream.responses.pop()
+        self.release(id)
+        return Option.Some(response)
+    }
+
+    /// Appends at most `max` received body bytes of a stream to `out`: the count. 0 when none wait; the body is complete once
+    /// `End` was seen. Reading is what lets the peer send more.
+    fn read(self, id: u32, out: *String, max: usize) -> Result<usize, HttpError> {
+        local at = self.indexOf(id)
+        if at.isNone() {
+            if !self.wasOpened(id) || self.wasReset(id) || self.peerResetIds.contains(&id) {
+                return Result.Err(HttpError.Unusable)
+            }
+            return Result.Ok(0)
+        }
+        local stream = self.streams.get(at.unwrap())
+        local n = stream.unread() < max ? stream.unread() : max
+        if n == 0 { return Result.Ok(0) }
+        out.append(stream.received.asStr()[stream.taken..stream.taken + n])
+        stream.taken += n
+        stream.consumed += n as i64
+        if !stream.remoteClosed && stream.consumed >= self.limits.window as i64 / 2 {
+            writeWindowUpdate(&self.out, id, stream.consumed as u64)
+            stream.receiveWindow += stream.consumed
+            stream.consumed = 0
+        }
+        self.giveBack(n as i64)
+        self.release(id)
+        if !self.dead { self.flush()? }
+        return Result.Ok(n)
+    }
+
+    /// The trailer fields of a `Trailers` event, once.
+    fn trailers(self, id: u32) -> Headers {
+        local at = self.indexOf(id)
+        if at.isNone() { return Headers() }
+        local stream = self.streams.get(at.unwrap())
+        if stream.trailersIn.isEmpty() { return Headers() }
+        local trailers = stream.trailersIn.pop()
+        self.release(id)
+        return trailers
+    }
+
+    fn allowsConnectProtocol(self) -> bool { return self.peerConnectProtocol }
+
+    /// Stops the `Body` and `End` events of an accepted tunnel, which its reader does not take.
+    fn quieten(self, id: u32) -> bool {
+        local at = self.indexOf(id)
+        if at.isNone() { return false }
+        local stream = self.streams.get(at.unwrap())
+        if !stream.tunnel || !stream.headSent || !stream.headReceived { return false }
+        stream.quiet = true
+        return true
+    }
+
+    /// Whether no more body bytes of a stream will come.
+    fn hasEnded(self, id: u32) -> bool {
+        local at = self.indexOf(id)
+        return at.isNone() || self.streams.get(at.unwrap()).remoteClosed
+    }
+
+    /// Whether `send` still has a stream to add to.
+    fn takesBody(self, id: u32) -> bool {
+        local at = self.indexOf(id)
+        if at.isNone() { return false }
+        local stream = self.streams.get(at.unwrap())
+        return !stream.localClosed && !stream.endPending
+    }
+
+    /// Whether the connection can still carry new streams.
+    fn isUsable(self) -> bool { return !self.dead && !self.goAwayReceived && !self.goAwaySent }
+}
+
+/// Adds a stream number to a list that keeps the latest ones.
+fn remember(ids: *Vec<u32>, id: u32) {
+    if ids.length() == RESET_MEMORY { local oldest = ids.remove(0) }
+    ids.push(id)
+}
+
+/// `u=N` and `i` of the `priority` field (RFC 9218 section 4); what cannot be read keeps its default.
+fn readPriority(value: str, urgency: *u8, incremental: *bool) {
+    local all = String(value)
+    for member in all.split(",") {
+        local text = member.trim()
+        if text.equals("i") || text.equals("i=?1") {
+            *incremental = true
+        } else if text.equals("i=?0") {
+            *incremental = false
+        } else if text.length() == 3 && text.startsWith("u=") && text.at(2) >= b'0' && text.at(2) <= b'7' {
+            *urgency = text.at(2) - b'0'
+        }
+    }
+}
+
+#if test
+from "../fake" import FakeStream
+from "tunnel" import h2Tunnel
+
+/// Moves what one end wrote to the input of the other.
+fn pass(from_: *FakeStream, to: *FakeStream) {
+    local data = from_.sent()
+    to.feed(data.asStr())
+}
+
+/// The events of a connection for the input it has, as "kind id" items, and the error that stopped it.
+fn pull(connection: *Http2Connection, stream: *FakeStream) -> String {
+    local out = String()
+    stream.failWith = WOULD_BLOCK
+    while true {
+        local got = connection.next()
+        if got.isErr() {
+            local e = got.unwrapErr()
+            if !isWouldBlock(&e) {
+                if out.length() > 0 { out.push(b' ') }
+                out.append(describe(&e).asStr())
+            }
+            break
+        }
+        local event = got.unwrap()
+        if event.isNone() { break }
+        note(&out, event.unwrap())
+    }
+    return out
+}
+
+/// What the fake gives when it has no input yet: the connection stays usable.
+const WOULD_BLOCK: i32 = 11
+
+fn isWouldBlock(error: *HttpError) -> bool {
+    switch *error {
+        case HttpError.Io(code) { return code == WOULD_BLOCK }
+        default { return false }
+    }
+}
+
+fn note(out: *String, event: H2Event) {
+    if out.length() > 0 { out.push(b' ') }
+    switch event {
+        case H2Event.Request(id) { out.append(format("request:{}", id as u64).asStr()) }
+        case H2Event.Response(id) { out.append(format("response:{}", id as u64).asStr()) }
+        case H2Event.Informational(id, status) { out.append(format("interim:{}:{}", id as u64, status as u64).asStr()) }
+        case H2Event.Body(id) { out.append(format("body:{}", id as u64).asStr()) }
+        case H2Event.Trailers(id) { out.append(format("trailers:{}", id as u64).asStr()) }
+        case H2Event.End(id) { out.append(format("end:{}", id as u64).asStr()) }
+        case H2Event.Reset(id, code) { out.append(format("reset:{}:{}", id as u64, code).asStr()) }
+        case H2Event.GoAway(id, code) { out.append(format("goaway:{}:{}", id as u64, code).asStr()) }
+    }
+}
+
+fn get(path: str) -> Request {
+    local request = Request(Method.Get, path)
+    request.authority.append("h")
+    return request
+}
+
+fn post(path: str) -> Request {
+    local request = Request(Method.Post, path)
+    request.authority.append("h")
+    return request
+}
+
+/// Passes bytes and reads events until both ends are quiet; appends what each saw.
+fn exchange(client: *Http2Connection, c: *FakeStream, server: *Http2Connection, s: *FakeStream, seenC: *String, seenS: *String) {
+    while true {
+        local moved = c.output.length() + s.output.length()
+        pass(c, s)
+        local atServer = pull(server, s)
+        pass(s, c)
+        local atClient = pull(client, c)
+        if atServer.length() > 0 {
+            seenS.append(atServer.asStr())
+            seenS.push(b' ')
+        }
+        if atClient.length() > 0 {
+            seenC.append(atClient.asStr())
+            seenC.push(b' ')
+        }
+        if moved == 0 { break }
+    }
+}
+
+@test fn aRequestAndAResponseWithBodies() {
+    for step in [1, 7, 1048576] {
+        local c = FakeStream("")
+        local s = FakeStream("")
+        c.step = step as usize
+        s.step = step as usize
+        local client = Http2Connection(c, Http2Role.Client)
+        local server = Http2Connection(s, Http2Role.Server)
+        local request = post("/a")
+        request.headers.add("Accept", "x")
+        local id = client.request(&request, false).unwrap()
+        client.send(id, "hello", true).unwrap()
+        local seenC = String()
+        local seenS = String()
+        exchange(&client, &c, &server, &s, &seenC, &seenS)
+        assert!(id == 1 && seenS.equals("request:1 body:1 end:1 "))
+        local got = server.takeRequest(1).unwrap()
+        assert!(got.target.equals("/a") && got.authority.equals("h") && got.headers.get("accept").unwrap().equals("x"))
+        local body = String()
+        assert!(server.read(1, &body, 100).unwrap() == 5 && body.equals("hello"))
+        server.respond(1, &Response(200), false).unwrap()
+        server.send(1, "world", true).unwrap()
+        exchange(&client, &c, &server, &s, &seenC, &seenS)
+        assert!(seenC.equals("response:1 body:1 end:1 "))
+        assert!(client.takeResponse(1).unwrap().status == 200)
+        local answer = String()
+        assert!(client.read(1, &answer, 100).unwrap() == 5 && answer.equals("world"))
+        assert!(client.streams.length() == 0 && server.streams.length() == 0)
+    }
+}
+
+@test fn streamsAreAnsweredInAnyOrder() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    local first = client.request(&get("/1"), true).unwrap()
+    local second = client.request(&get("/2"), true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(first == 1 && second == 3 && seenS.equals("request:1 end:1 request:3 end:3 "))
+    server.respond(3, &Response(201), true).unwrap()
+    server.respond(1, &Response(200), true).unwrap()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(seenC.equals("response:3 end:3 response:1 end:1 "))
+    assert!(client.takeResponse(3).unwrap().status == 201 && client.takeResponse(1).unwrap().status == 200)
+}
+
+@test fn aBodyLargerThanTheWindowsArrivesAsItIsRead() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    local id = client.request(&post("/big"), false).unwrap()
+    local big = String()
+    for i in 0..200000 { big.push((i % 251) as u8) }
+    client.send(id, &big, true).unwrap()
+    local got = String()
+    local seenC = String()
+    local seenS = String()
+    for round in 0..40 {
+        exchange(&client, &c, &server, &s, &seenC, &seenS)
+        // without a read the peer stops at the window
+        if round == 0 { assert!(server.streams.get(0).unread() == 65535) }
+        while server.read(id, &got, 10000).unwrap() > 0 { }
+        if got.length() == big.length() { break }
+    }
+    assert!(got.equals(&big))
+}
+
+@test fn interimTrailersAndHead() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    local request = Request(Method.Head, "/h")
+    request.authority.append("h")
+    client.request(&request, true).unwrap()
+    client.request(&get("/t"), true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    local head = Response(200)
+    head.headers.add("content-length", "10")
+    server.respond(1, &Response(103), false).unwrap()
+    server.respond(1, &head, false).unwrap()
+    server.send(1, "not sent", true).unwrap()
+    server.respond(3, &Response(200), false).unwrap()
+    server.send(3, "x", false).unwrap()
+    local trailers = Headers()
+    trailers.add("X-Sum", "9")
+    server.sendTrailers(3, &trailers).unwrap()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(seenC.equals("interim:1:103 response:1 end:1 response:3 body:3 trailers:3 end:3 "))
+    assert!(client.trailers(3).get("x-sum").unwrap().equals("9"))
+}
+
+@test fn anExtendedConnectGivesAStreamEachWay() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    server.limits.connectProtocol = true
+    local request = Request(Method.Connect, "/chat")
+    request.authority.append("h")
+    request.protocol.append("websocket")
+    assert!(client.request(&request, false).isErr())
+    client.flush().unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(client.allowsConnectProtocol())
+    local id = client.request(&request, false).unwrap()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(server.takeRequest(id).unwrap().protocol.equals("websocket") && h2Tunnel(&server, id).isNone())
+    server.respond(id, &Response(200), false).unwrap()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(client.takeResponse(id).unwrap().status == 200)
+    local atClient = h2Tunnel(&client, id).unwrap()
+    local atServer = h2Tunnel(&server, id).unwrap()
+    assert!(atClient.write("ping").unwrap() == 4)
+    pass(&c, &s)
+    local got = String()
+    assert!(atServer.read(&got, 100).unwrap() == 4 && got.equals("ping"))
+    atServer.write("pong").unwrap()
+    atServer.close().unwrap()
+    pass(&s, &c)
+    local back = String()
+    assert!(atClient.read(&back, 100).unwrap() == 4 && back.equals("pong") && atClient.read(&back, 100).unwrap() == 0)
+}
+
+@test fn shutdownLetsTheStreamsUnderWayFinish() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    local id = client.request(&get("/"), true).unwrap()
+    pass(&c, &s)
+    local seenS = pull(&server, &s)
+    server.shutdown().unwrap()
+    local seenC = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(seenC.equals("goaway:2147483647:0 goaway:1:0 ") && !client.isUsable())
+    assert!(client.request(&get("/"), true).isErr())
+    server.respond(id, &Response(204), true).unwrap()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(client.takeResponse(id).unwrap().status == 204)
+}
+
+@test fn streamsTheServerDidNotTakeAreReported() {
+    local c = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    client.request(&get("/1"), true).unwrap()
+    client.request(&get("/2"), true).unwrap()
+    local frames = String()
+    writeFrame(&frames, SETTINGS, 0, 0, "")
+    writeGoAway(&frames, 1, NO_ERROR)
+    c.feed(frames.asStr())
+    assert!(pull(&client, &c).equals("goaway:1:0 reset:3:7"))
+}
+
+// ---- hostile input ----
+
+/// The preface and empty SETTINGS of a client.
+fn opening() -> String {
+    local out = String(PREFACE)
+    writeFrame(&out, SETTINGS, 0, 0, "")
+    return out
+}
+
+/// A HEADERS frame of a request without a body.
+fn headersOf(out: *String, encoder: *HpackEncoder, id: u32, flags: u8, extra: str) {
+    local block = String()
+    encoder.begin(&block)
+    encoder.field(":method", extra.len > 0 ? "POST" : "GET", false, &block)
+    encoder.field(":scheme", "https", false, &block)
+    encoder.field(":path", "/", false, &block)
+    encoder.field(":authority", "h", false, &block)
+    if extra.len > 0 { encoder.field("content-length", extra, false, &block) }
+    writeFrame(out, HEADERS, flags, id, block.asStr())
+}
+
+/// What a server makes of the frames after the opening: its events and the error.
+fn serve(frames: *String) -> String {
+    local s = FakeStream(opening().asStr())
+    s.feed(frames.asStr())
+    local server = Http2Connection(s, Http2Role.Server)
+    return pull(&server, &s)
+}
+
+fn endsWith(text: *String, end: str) -> bool {
+    return text.length() >= end.len && text.asStr()[text.length() - end.len..text.length()] == end
+}
+
+@test fn theConnectionStartsWithThePrefaceAndSettings() {
+    local s = FakeStream("GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+    local server = Http2Connection(s, Http2Role.Server)
+    assert!(pull(&server, &s).equals("protocol error 1: no connection preface"))
+    local late = FakeStream(PREFACE)
+    local frames = String()
+    writeFrame(&frames, PING, 0, 0, "12345678")
+    late.feed(frames.asStr())
+    local other = Http2Connection(late, Http2Role.Server)
+    assert!(pull(&other, &late).equals("protocol error 1: no SETTINGS first"))
+}
+
+@test fn pushIsRefused() {
+    local c = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    client.request(&get("/"), true).unwrap()
+    local frames = String()
+    writeFrame(&frames, SETTINGS, 0, 0, "")
+    writeFrame(&frames, 5, END_HEADERS, 1, "\x00\x00\x00\x02")
+    c.feed(frames.asStr())
+    assert!(pull(&client, &c).equals("protocol error 1: push is disabled"))
+}
+
+@test fn framesAgainstTheStreamStateEndTheConnection() {
+    local idle = String()
+    writeFrame(&idle, DATA, 0, 1, "x")
+    assert!(serve(&idle).equals("protocol error 1: DATA on an idle stream"))
+    local reset = String()
+    writeRstStream(&reset, 1, CANCEL)
+    assert!(serve(&reset).equals("protocol error 1: RST_STREAM on an idle stream"))
+    local window = String()
+    writeWindowUpdate(&window, 1, 1)
+    assert!(serve(&window).equals("protocol error 1: WINDOW_UPDATE on an idle stream"))
+    local encoder = HpackEncoder(TABLE_SIZE)
+    local even = String()
+    headersOf(&even, &encoder, 2, END_HEADERS | END_STREAM, "")
+    assert!(serve(&even).equals("protocol error 1: a client opens odd streams"))
+    local again = String()
+    local second = HpackEncoder(TABLE_SIZE)
+    headersOf(&again, &second, 1, END_HEADERS | END_STREAM, "")
+    headersOf(&again, &second, 1, END_HEADERS | END_STREAM, "")
+    assert!(serve(&again).equals("request:1 end:1 protocol error 5: HEADERS after END_STREAM"))
+}
+
+@test fn aBodyThatDiffersFromItsLengthResetsTheStream() {
+    for pair in [("1", "ab"), ("3", "ab")] {
+        local (length, body) = *pair
+        local encoder = HpackEncoder(TABLE_SIZE)
+        local frames = String()
+        headersOf(&frames, &encoder, 1, END_HEADERS, length)
+        writeFrame(&frames, DATA, END_STREAM, 1, body)
+        assert!(serve(&frames).equals("request:1 reset:1:1"))
+    }
+}
+
+@test fn rapidResetEndsTheConnection() {
+    local encoder = HpackEncoder(TABLE_SIZE)
+    local frames = String()
+    for i in 0..300 {
+        headersOf(&frames, &encoder, (i * 2 + 1) as u32, END_HEADERS | END_STREAM, "")
+        writeRstStream(&frames, (i * 2 + 1) as u32, CANCEL)
+    }
+    local s = FakeStream(opening().asStr())
+    s.feed(frames.asStr())
+    local server = Http2Connection(s, Http2Role.Server)
+    local seen = pull(&server, &s)
+    assert!(endsWith(&seen, "protocol error 11: too many reset streams") && server.lastPeerStream == 401)
+}
+
+@test fn resetsTheServerIsMadeToSendEndTheConnection() {
+    local encoder = HpackEncoder(TABLE_SIZE)
+    local frames = String()
+    for i in 0..300 {
+        headersOf(&frames, &encoder, (i * 2 + 1) as u32, END_HEADERS | END_STREAM, "")
+        writeWindowUpdate(&frames, (i * 2 + 1) as u32, 0)
+    }
+    local seen = serve(&frames)
+    assert!(endsWith(&seen, "protocol error 11: too many reset streams"))
+}
+
+@test fn anEndlessHeaderBlockEndsTheConnection() {
+    local frames = String()
+    writeFrame(&frames, HEADERS, 0, 1, "")
+    for i in 0..40 { writeFrame(&frames, CONTINUATION, 0, 1, "") }
+    assert!(serve(&frames).equals("protocol error 11: header block too large"))
+    local broken_ = String()
+    writeFrame(&broken_, HEADERS, 0, 1, "")
+    writeFrame(&broken_, PING, 0, 0, "12345678")
+    assert!(serve(&broken_).equals("protocol error 1: header block interrupted"))
+}
+
+@test fn floodsOfEmptyFramesEndTheConnection() {
+    for kind in [PING, SETTINGS, 200, PRIORITY] {
+        local frames = String()
+        for i in 0..1100 {
+            if *kind == PING { writeFrame(&frames, PING, 0, 0, "12345678") }
+            if *kind == SETTINGS { writeFrame(&frames, SETTINGS, 0, 0, "") }
+            if *kind == 200 { writeFrame(&frames, 200, 0, 0, "") }
+            if *kind == PRIORITY { writeFrame(&frames, PRIORITY, 0, 1, "12345") }
+        }
+        assert!(serve(&frames).equals("protocol error 11: too many empty frames"))
+    }
+    local encoder = HpackEncoder(TABLE_SIZE)
+    local empty = String()
+    headersOf(&empty, &encoder, 1, END_HEADERS, "5")
+    for i in 0..1100 { writeFrame(&empty, DATA, 0, 1, "") }
+    local seen = serve(&empty)
+    assert!(endsWith(&seen, "protocol error 11: too many empty frames"))
+}
+
+@test fn windowsDoNotOverflow() {
+    local whole = String()
+    writeWindowUpdate(&whole, 0, 2147483647)
+    assert!(serve(&whole).equals("protocol error 3: window overflow"))
+    local setting = String()
+    local payload = String()
+    writeSetting(&payload, INITIAL_WINDOW_SIZE, 2147483648)
+    writeFrame(&setting, SETTINGS, 0, 0, payload.asStr())
+    assert!(serve(&setting).equals("protocol error 3: window setting too large"))
+    local encoder = HpackEncoder(TABLE_SIZE)
+    local stream = String()
+    headersOf(&stream, &encoder, 1, END_HEADERS | END_STREAM, "")
+    writeWindowUpdate(&stream, 1, 2147483647)
+    assert!(serve(&stream).equals("request:1 end:1 reset:1:3"))
+}
+
+@test fn aHeaderListOverTheLimitEndsTheConnection() {
+    // One large field in the table, then many one-byte references to it.
+    local block = String()
+    local encoder = HpackEncoder(TABLE_SIZE)
+    encoder.begin(&block)
+    local value = String()
+    for i in 0..3000 { value.push(b'a') }
+    encoder.field("x", value.asStr(), false, &block)
+    for i in 0..100 { block.push(0xbe) }
+    local frames = String()
+    writeFrame(&frames, HEADERS, END_HEADERS | END_STREAM, 1, block.asStr())
+    local seen = serve(&frames)
+    assert!(seen.startsWith("protocol error 11:"))
+}
+
+@test fn streamsOverTheLimitAreRefused() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    server.limits.maxStreams = 1
+    client.request(&get("/1"), true).unwrap()
+    client.request(&get("/2"), true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(seenS.equals("request:1 end:1 ") && seenC.equals("reset:3:7 "))
+}
+
+@test fn aBodyOverTheLimitResetsTheStream() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    server.limits.maxBody = 4
+    local id = client.request(&post("/"), false).unwrap()
+    client.send(id, "12345", true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(seenS.equals("request:1 reset:1:8 ") && seenC.equals("reset:1:8 "))
+}
+
+@test fn anEarlyAnswerSurvivesTheReset() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    local id = client.request(&post("/"), false).unwrap()
+    pass(&c, &s)
+    local seenS = pull(&server, &s)
+    local taken = server.takeRequest(id)
+    server.respond(id, &Response(413), false).unwrap()
+    server.send(id, "no", true).unwrap()
+    local seenC = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(seenC.equals("response:1 body:1 end:1 "))
+    local body = String()
+    assert!(client.takeResponse(id).unwrap().status == 413 && client.read(id, &body, 10).unwrap() == 2)
+    assert!(client.send(id, "late", true).isErr())
+}
+
+@test fn framesOnAClosedStreamAreNotSilentlyDropped() {
+    // after the peer's own reset
+    local first = HpackEncoder(TABLE_SIZE)
+    local reset = String()
+    headersOf(&reset, &first, 1, END_HEADERS, "5")
+    writeRstStream(&reset, 1, CANCEL)
+    writeFrame(&reset, DATA, 0, 1, "x")
+    local s = FakeStream(opening().asStr())
+    s.feed(reset.asStr())
+    local server = Http2Connection(s, Http2Role.Server)
+    assert!(pull(&server, &s).equals("request:1 reset:1:8"))
+    local answer = String()
+    writeRstStream(&answer, 1, STREAM_CLOSED)
+    assert!(endsWith(&s.output, answer.asStr()))
+    // after both ends finished
+    local c = FakeStream("")
+    local t = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local other = Http2Connection(t, Http2Role.Server)
+    local id = client.request(&get("/"), true).unwrap()
+    pass(&c, &t)
+    local seen = pull(&other, &t)
+    other.respond(id, &Response(204), true).unwrap()
+    local taken = other.takeRequest(id)
+    local late = String()
+    writeFrame(&late, DATA, END_STREAM, id, "x")
+    t.feed(late.asStr())
+    local sent = t.sent()
+    local after = pull(&other, &t)
+    local refusal = String()
+    writeRstStream(&refusal, id, STREAM_CLOSED)
+    assert!(endsWith(&t.output, refusal.asStr()))
+}
+
+@test fn whatStillComesForAStreamAfterGoAwayIsIgnored() {
+    local s = FakeStream(opening().asStr())
+    local server = Http2Connection(s, Http2Role.Server)
+    local nothing = pull(&server, &s)
+    server.shutdown().unwrap()
+    local frames = String()
+    writeFrame(&frames, PING, ACK, 0, "shutdown")
+    local encoder = HpackEncoder(TABLE_SIZE)
+    headersOf(&frames, &encoder, 1, END_HEADERS, "1")
+    writeFrame(&frames, DATA, END_STREAM, 1, "x")
+    writeRstStream(&frames, 1, CANCEL)
+    s.feed(frames.asStr())
+    assert!(pull(&server, &s).length() == 0)
+}
+
+@test fn whatWaitsForClosedWindowsIsBoundedOverAllStreams() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    client.limits.window = 0
+    server.limits.maxQueued = 100
+    local first = client.request(&get("/1"), true).unwrap()
+    local second = client.request(&get("/2"), true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    server.respond(first, &Response(200), false).unwrap()
+    server.respond(second, &Response(200), false).unwrap()
+    local half = String()
+    for i in 0..60 { half.push(b'a') }
+    server.send(first, &half, false).unwrap()
+    assert!(server.sendRoom(second) == 40 && server.send(second, &half, false).isErr())
+}
+
+@test fn aPeerThatStopsMidFrameIsAnError() {
+    local s = FakeStream(opening().asStr())
+    s.feed("\x00\x00\x08\x06")
+    local server = Http2Connection(s, Http2Role.Server)
+    assert!(pull(&server, &s).length() == 0)
+    s.failWith = 0
+    local got = server.next()
+    assert!(got.isErr())
+}
+
+@test fn theUrgencyOfAStreamCanBeChanged() {
+    local c = FakeStream("")
+    local s = FakeStream("")
+    local client = Http2Connection(c, Http2Role.Client)
+    local server = Http2Connection(s, Http2Role.Server)
+    local request = get("/")
+    request.headers.add("priority", "u=5")
+    local id = client.request(&request, true).unwrap()
+    local seenC = String()
+    local seenS = String()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(server.streams.get(0).urgency == 5 && !server.streams.get(0).incremental)
+    client.prioritize(id, 1, true).unwrap()
+    exchange(&client, &c, &server, &s, &seenC, &seenS)
+    assert!(server.streams.get(0).urgency == 1 && server.streams.get(0).incremental)
+}
+#endif

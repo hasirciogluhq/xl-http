@@ -88,6 +88,8 @@ fn writeFraming(out: *String, size: BodySize) {
 export fn writeRequestHead(out: *String, request: *Request, size: BodySize) -> Result<bool, HttpError> {
     local method = methodText(&request.method)
     if !isToken(method) { return unwritable("invalid method") }
+    // without this it would go out as a plain CONNECT, which means something else
+    if request.protocol.length() > 0 { return unwritable("an extended CONNECT needs HTTP/2 or HTTP/3") }
     if !isTarget(request.target.asStr()) { return unwritable("invalid request target") }
     if method == "CONNECT" && !isAuthorityWithPort(request.target.asStr()) { return unwritable("CONNECT needs host:port") }
     local old = request.version == Version.Http10
@@ -186,6 +188,12 @@ fn requestText(request: *Request, size: BodySize) -> String {
     assert!(requestText(&request, BodySize.Length(5)).equals(expected))
     assert!(requestText(&request, BodySize.Unknown).find("Transfer-Encoding: chunked\r\n\r\n") > 0)
     assert!(requestText(&request, BodySize.Empty).find("Content-Length: 0\r\n") > 0)
+}
+
+@test fn anExtendedConnectIsNotWrittenAsAPlainOne() {
+    local request = Request(Method.Connect, "h:443")
+    request.protocol.append("websocket")
+    assert!(requestText(&request, BodySize.Empty).equals("cannot send: an extended CONNECT needs HTTP/2 or HTTP/3"))
 }
 
 @test fn aRequestThatWouldInjectIsRefused() {

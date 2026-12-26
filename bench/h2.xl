@@ -1,0 +1,74 @@
+// Speed of header compression, the hot path of an HTTP/2 head. Each case runs for about a second on one thread; nothing here
+// passes or fails.
+//   xl run -O3 bench/h2.xl
+from "std/str/string" import String
+from "std/io" import println
+from "std/sys" import sysClockNanos
+from "../src/headers" import Headers
+from "../src/h2/hpack/codec" import HpackEncoder, HpackDecoder
+
+define ROUND = 1000             // iterations between two looks at the clock
+define SECOND = 1000000000
+
+fn report(name: str, done: u64, bytes: usize, nanos: i64) {
+    local each = nanos as u64 * 10 / done
+    println("{}: {}.{} ns each, {} bytes of block", name, each / 10, each % 10, bytes)
+}
+
+/// The fields of a browser's request.
+fn requestFields() -> Headers {
+    local out = Headers()
+    out.add(":method", "GET")
+    out.add(":scheme", "https")
+    out.add(":path", "/items/42?fields=name,price")
+    out.add(":authority", "api.example.com")
+    out.add("user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")
+    out.add("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+    out.add("accept-language", "en-US,en;q=0.5")
+    out.add("accept-encoding", "gzip, deflate, br")
+    out.add("cache-control", "max-age=0")
+    return out
+}
+
+fn encode(encoder: *HpackEncoder, fields: *Headers, out: *String) {
+    out.clear()
+    encoder.begin(out)
+    for field in fields.items { encoder.field(field.name.asStr(), field.value.asStr(), false, out) }
+}
+
+/// `capacity` 0 writes every field as a literal; 4096 finds them in the table from the second block on.
+fn blocks(name: str, capacity: usize) {
+    local fields = requestFields()
+    local encoder = HpackEncoder(capacity)
+    local block = String()
+    local done: u64 = 0
+    local start = sysClockNanos()
+    while sysClockNanos() - start < SECOND {
+        for i in 0..ROUND { encode(&encoder, &fields, &block) }
+        done += ROUND
+    }
+    report(name, done, block.length(), sysClockNanos() - start)
+
+    local decoder = HpackDecoder(4096, 65536)
+    local first = HpackEncoder(capacity)
+    local into = Headers()
+    encode(&first, &fields, &block)
+    decoder.decode(block.asStr(), &into).unwrap()
+    encode(&first, &fields, &block)
+    done = 0
+    start = sysClockNanos()
+    while sysClockNanos() - start < SECOND {
+        for i in 0..ROUND {
+            into = Headers()
+            decoder.decode(block.asStr(), &into).unwrap()
+        }
+        done += ROUND
+    }
+    report("  and decode", done, block.length(), sysClockNanos() - start)
+}
+
+@entry fn main() -> i32 {
+    blocks("encode, all literals", 0)
+    blocks("encode, from the table", 4096)
+    return 0
+}

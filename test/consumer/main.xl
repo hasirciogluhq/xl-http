@@ -9,7 +9,7 @@ from "github.com/hasirciogluhq/xl-http" import HttpError, describe, statusFor, M
     Field, Headers, Url, Version, BodySize, Request, Response, ByteStream, Upgraded, RangeSpec, ByteRange, ContentRange,
     parseRange, resolveRanges, contentRange, unsatisfiedRange, parseContentRange, EntityTag, Precondition,
     evaluatePreconditions, rangeApplies, preferredMediaType, preferredLanguage, preferredToken, CacheControl,
-    parseCacheControl, Limits, ClientConnection, ServerConnection
+    parseCacheControl, Limits, ClientConnection, ServerConnection, Http2Connection, Http2Role, H2Event, h2Tunnel
 
 /// Gives `input` and keeps what is written.
 class Memory {
@@ -105,7 +105,34 @@ fn helpers() -> bool {
         parseHttpDate(&date, 2026).isSome() && reasonPhrase(200).len > 0
 }
 
+/// An HTTP/2 client opens a stream and a server, given those bytes, sees the request and answers it.
+fn http2() -> Result<bool, HttpError> {
+    local none = Memory(String())
+    local client = Http2Connection(none, Http2Role.Client)
+    local url = String("https://example.com/a")
+    local parsed = Url.parse(&url)?
+    local id = client.request(&Request.forUrl(Method.Get, &parsed), true)?
+    local peer = Memory(none.output.clone())
+    local server = Http2Connection(peer, Http2Role.Server)
+    local event = server.next()?
+    if event.isNone() { return Result.Ok(false) }
+    local asked = false
+    switch event.unwrap() {
+        case H2Event.Request(stream) { asked = stream == id }
+        default { }
+    }
+    local request = server.takeRequest(id)
+    server.respond(id, &Response(200), true)?
+    local tunnel = h2Tunnel(&server, id)
+    return Result.Ok(asked && request.isSome() && tunnel.isNone() && peer.output.length() > 0)
+}
+
 @entry fn main() -> i32 {
+    local second = http2()
+    if second.isErr() || !second.unwrap() {
+        println("consumer failed: HTTP/2")
+        return 1
+    }
     local result = roundTrip()
     switch result {
         case Result.Err(e) {

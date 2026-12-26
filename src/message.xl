@@ -31,6 +31,9 @@ export class Request {
     scheme: String
     /// `host[:port]` the request is for; "" when unknown. A server fills it from the request, whatever the version.
     authority: String
+    /// The protocol of an extended CONNECT of HTTP/2 or HTTP/3, such as "websocket" (the `:protocol` pseudo-field); else "".
+    /// HTTP/1.1 asks for this with an `Upgrade` field and refuses to send a request that has it.
+    protocol: String
     /// The version a received request came with. A client connection sends its own.
     version: Version
     headers: Headers
@@ -40,6 +43,7 @@ export class Request {
         self.target = target.clone()
         self.scheme = String()
         self.authority = String()
+        self.protocol = String()
         self.version = Version.Http11
         self.headers = Headers()
     }
@@ -50,6 +54,7 @@ export class Request {
         self.target = String(target)
         self.scheme = String()
         self.authority = String()
+        self.protocol = String()
         self.version = Version.Http11
         self.headers = Headers()
     }

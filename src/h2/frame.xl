@@ -1,0 +1,219 @@
+// HTTP/2 frames (RFC 9113 sections 4 and 6): their bytes and the rules one frame alone can break. No I/O and no state.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "../error" import HttpError
+
+export const HEADER_SIZE: usize = 9
+export const DEFAULT_FRAME_SIZE: usize = 16384
+export const LARGEST_FRAME_SIZE: usize = 16777215
+
+export const DATA: u8 = 0
+export const HEADERS: u8 = 1
+export const PRIORITY: u8 = 2
+export const RST_STREAM: u8 = 3
+export const SETTINGS: u8 = 4
+export const PUSH_PROMISE: u8 = 5
+export const PING: u8 = 6
+export const GOAWAY: u8 = 7
+export const WINDOW_UPDATE: u8 = 8
+export const CONTINUATION: u8 = 9
+export const PRIORITY_UPDATE: u8 = 16          // RFC 9218
+
+export const END_STREAM: u8 = 1
+export const ACK: u8 = 1
+export const END_HEADERS: u8 = 4
+export const PADDED: u8 = 8
+export const HAS_PRIORITY: u8 = 32
+
+// Error codes (section 7).
+export const NO_ERROR: u64 = 0
+export const PROTOCOL_ERROR: u64 = 1
+export const INTERNAL_ERROR: u64 = 2
+export const FLOW_CONTROL_ERROR: u64 = 3
+export const STREAM_CLOSED: u64 = 5
+export const FRAME_SIZE_ERROR: u64 = 6
+export const REFUSED_STREAM: u64 = 7
+export const CANCEL: u64 = 8
+export const COMPRESSION_ERROR: u64 = 9
+export const CONNECT_ERROR: u64 = 10
+export const ENHANCE_YOUR_CALM: u64 = 11
+
+// Settings (section 6.5.2, and RFC 8441 and 9218).
+export const HEADER_TABLE_SIZE: u16 = 1
+export const ENABLE_PUSH: u16 = 2
+export const MAX_CONCURRENT_STREAMS: u16 = 3
+export const INITIAL_WINDOW_SIZE: u16 = 4
+export const MAX_FRAME_SIZE: u16 = 5
+export const MAX_HEADER_LIST_SIZE: u16 = 6
+export const ENABLE_CONNECT_PROTOCOL: u16 = 8
+export const NO_RFC7540_PRIORITIES: u16 = 9
+
+/// What a client sends before its first frame (section 3.4).
+export const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+export struct Frame {
+    length: usize               // of the payload
+    kind: u8
+    flags: u8
+    stream: u32
+}
+
+export fn has(flags: u8, flag: u8) -> bool { return flags & flag != 0 }
+
+export fn readNumber(data: str, at: usize, width: usize) -> u64 {
+    local out: u64 = 0
+    for i in at..at + width { out = out << 8 | data[i] as u64 }
+    return out
+}
+
+export fn writeNumber(out: *String, value: u64, width: usize) {
+    for i in 0..width { out.push((value >> ((width - 1 - i) * 8) as u64 & 255) as u8) }
+}
+
+/// The 9 bytes of a frame header; `data` must hold them. The reserved bit of the stream is ignored.
+export fn parseHeader(data: str) -> Frame {
+    return Frame {
+        length: readNumber(data, 0, 3) as usize,
+        kind: data[3],
+        flags: data[4],
+        stream: (readNumber(data, 5, 4) & 0x7fffffff) as u32,
+    }
+}
+
+export fn writeHeader(out: *String, length: usize, kind: u8, flags: u8, stream: u32) {
+    writeNumber(out, length as u64, 3)
+    out.push(kind)
+    out.push(flags)
+    writeNumber(out, stream as u64, 4)
+}
+
+/// A whole frame.
+export fn writeFrame(out: *String, kind: u8, flags: u8, stream: u32, payload: str) {
+    writeHeader(out, payload.len, kind, flags, stream)
+    out.append(payload)
+}
+
+export fn writeSetting(out: *String, id: u16, value: u64) {
+    writeNumber(out, id as u64, 2)
+    writeNumber(out, value, 4)
+}
+
+export fn writeRstStream(out: *String, stream: u32, code: u64) {
+    writeHeader(out, 4, RST_STREAM, 0, stream)
+    writeNumber(out, code, 4)
+}
+
+export fn writeWindowUpdate(out: *String, stream: u32, increment: u64) {
+    writeHeader(out, 4, WINDOW_UPDATE, 0, stream)
+    writeNumber(out, increment, 4)
+}
+
+export fn writeGoAway(out: *String, lastStream: u32, code: u64) {
+    writeHeader(out, 8, GOAWAY, 0, 0)
+    writeNumber(out, lastStream as u64, 4)
+    writeNumber(out, code, 4)
+}
+
+export fn failure<T>(code: u64, what: str) -> Result<T, HttpError> {
+    return Result.Err(HttpError.Protocol(code, String(what)))
+}
+
+/// What the header alone decides: the size against `maxFrame` and the frame type, and which stream a type belongs to.
+/// An unknown type passes and is to be ignored.
+export fn checkHeader(frame: Frame, maxFrame: usize) -> Result<bool, HttpError> {
+    if frame.length > maxFrame { return failure<bool>(FRAME_SIZE_ERROR, "frame over the size limit") }
+    local onStream = frame.stream != 0
+    switch frame.kind {
+        case 0, 1, 9 {
+            if !onStream { return failure<bool>(PROTOCOL_ERROR, "stream frame on stream 0") }
+        }
+        case 2 {
+            if !onStream { return failure<bool>(PROTOCOL_ERROR, "PRIORITY on stream 0") }
+        }
+        case 3 {
+            if !onStream { return failure<bool>(PROTOCOL_ERROR, "RST_STREAM on stream 0") }
+            if frame.length != 4 { return failure<bool>(FRAME_SIZE_ERROR, "RST_STREAM size") }
+        }
+        case 4 {
+            if onStream { return failure<bool>(PROTOCOL_ERROR, "SETTINGS on a stream") }
+            if frame.length % 6 != 0 || has(frame.flags, ACK) && frame.length != 0 {
+                return failure<bool>(FRAME_SIZE_ERROR, "SETTINGS size")
+            }
+        }
+        case 5 { return failure<bool>(PROTOCOL_ERROR, "push is disabled") }
+        case 6 {
+            if onStream { return failure<bool>(PROTOCOL_ERROR, "PING on a stream") }
+            if frame.length != 8 { return failure<bool>(FRAME_SIZE_ERROR, "PING size") }
+        }
+        case 7 {
+            if onStream { return failure<bool>(PROTOCOL_ERROR, "GOAWAY on a stream") }
+            if frame.length < 8 { return failure<bool>(FRAME_SIZE_ERROR, "GOAWAY size") }
+        }
+        case 8 {
+            if frame.length != 4 { return failure<bool>(FRAME_SIZE_ERROR, "WINDOW_UPDATE size") }
+        }
+        default { }
+    }
+    return Result.Ok(true)
+}
+
+/// Where the content of a DATA or HEADERS payload is, without its padding and priority fields.
+export struct Content {
+    first: usize
+    end: usize
+}
+
+export fn contentOf(frame: Frame, payload: str) -> Result<Content, HttpError> {
+    local first: usize = 0
+    local padding: usize = 0
+    if has(frame.flags, PADDED) {
+        if payload.len == 0 { return failure<Content>(FRAME_SIZE_ERROR, "padded frame without a pad length") }
+        padding = payload[0] as usize
+        first = 1
+    }
+    if frame.kind == HEADERS && has(frame.flags, HAS_PRIORITY) { first += 5 }
+    if first > payload.len { return failure<Content>(FRAME_SIZE_ERROR, "frame too short for its fields") }
+    if padding > payload.len - first { return failure<Content>(PROTOCOL_ERROR, "padding longer than the payload") }
+    return Result.Ok(Content { first: first, end: payload.len - padding })
+}
+
+#if test
+from "../error" import describe
+
+/// "ok" or the error of a header.
+fn checked(length: usize, kind: u8, flags: u8, stream: u32) -> String {
+    local result = checkHeader(Frame { length: length, kind: kind, flags: flags, stream: stream }, DEFAULT_FRAME_SIZE)
+    switch result {
+        case Result.Ok(_) { return String("ok") }
+        case Result.Err(e) { return describe(&e) }
+    }
+}
+
+@test fn aHeaderReadsBack() {
+    local out = String()
+    writeHeader(&out, 66051, HEADERS, END_HEADERS, 2147483647)
+    local frame = parseHeader(out.asStr())
+    assert!(out.length() == 9 && frame.length == 66051 && frame.kind == HEADERS)
+    assert!(frame.flags == END_HEADERS && frame.stream == 2147483647)
+}
+
+@test fn eachTypeHasItsStreamAndSize() {
+    assert!(checked(0, DATA, 0, 1).equals("ok") && checked(1, 200, 0, 0).equals("ok"))
+    assert!(checked(16385, DATA, 0, 1).equals("protocol error 6: frame over the size limit"))
+    for bad in [(0, 0, 0, 0), (0, 1, 0, 0), (5, 2, 0, 0), (4, 3, 0, 0), (0, 4, 0, 1), (8, 5, 0, 1), (8, 6, 0, 1), (8, 7, 0, 1),
+        (0, 9, 0, 0), (3, 3, 0, 1), (5, 4, 0, 0), (6, 4, 1, 0), (7, 6, 0, 0), (4, 7, 0, 0), (5, 8, 0, 0)] {
+        local (length, kind, flags, stream) = *bad
+        assert!(!checked(length as usize, kind as u8, flags as u8, stream as u32).equals("ok"))
+    }
+}
+
+@test fn paddingStaysInsideThePayload() {
+    local frame = Frame { length: 5, kind: DATA, flags: PADDED, stream: 1 }
+    local content = contentOf(frame, "\x02ab\x00\x00").unwrap()
+    assert!(content.first == 1 && content.end == 3)
+    assert!(contentOf(frame, "\x05abcd").isErr() && contentOf(frame, "").isErr())
+    local priority = Frame { length: 3, kind: HEADERS, flags: HAS_PRIORITY, stream: 1 }
+    assert!(contentOf(priority, "abc").isErr())
+}
+#endif

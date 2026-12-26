@@ -26,6 +26,8 @@ export enum HttpError {
     Unwritable(String)
     /// Not an `http://` or `https://` URL.
     Url
+    /// The connection broke a rule of HTTP/2 or HTTP/3 and ends. The number is the error code of that protocol.
+    Protocol(u64, String)
 }
 
 /// `Malformed` with a text of this package.
@@ -48,6 +50,7 @@ export fn describe(e: *HttpError) -> String {
         case HttpError.Unusable { return String("the connection cannot be used again") }
         case HttpError.Unwritable(why) { return format("cannot send: {}", &why) }
         case HttpError.Url { return String("not an http:// or https:// URL") }
+        case HttpError.Protocol(code, what) { return format("protocol error {}: {}", code, &what) }
     }
 }
 
@@ -60,7 +63,9 @@ export fn statusFor(e: *HttpError) -> u16 {
         case HttpError.BodyTooLarge { return 413 }
         case HttpError.UnsupportedCoding { return 501 }
         case HttpError.UnsupportedVersion { return 505 }
-        case HttpError.Io(_), HttpError.Closed, HttpError.Unusable, HttpError.Unwritable, HttpError.Url { return 0 }
+        case HttpError.Io(_), HttpError.Closed, HttpError.Unusable, HttpError.Unwritable, HttpError.Url, HttpError.Protocol {
+            return 0
+        }
     }
 }
 
@@ -69,7 +74,8 @@ export fn isStreamFailure(e: *HttpError) -> bool {
     switch *e {
         case HttpError.Io(_), HttpError.Closed { return true }
         case HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge, HttpError.BodyTooLarge,
-            HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Unwritable, HttpError.Url {
+            HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Unwritable, HttpError.Url,
+            HttpError.Protocol {
             return false
         }
     }

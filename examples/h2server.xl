@@ -1,0 +1,75 @@
+// Answers HTTP/2 requests without TLS (prior knowledge) on 127.0.0.1:8081, a thread for each connection.
+//   xl run examples/h2server.xl
+//   curl --http2-prior-knowledge -d hello http://127.0.0.1:8081/echo
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/result" import Result
+from "std/io" import println
+from "std/sys" import sysTcpSocket, sysTcpListen, sysTcpAccept, sysClose
+from "std/thread/thread" import threadStart
+from "../src/index" import HttpError, describe, Response, Http2Connection, Http2Role, H2Event
+from "socket" import Socket
+
+define LOOPBACK = 0x7F000001
+define PORT = 8081
+
+/// Echoes the body of each request, or names the request when it has none.
+fn answer(server: *Http2Connection, id: u32, head: *String, body: *String) -> Result<bool, HttpError> {
+    local response = Response(200)
+    response.headers.add("content-type", "text/plain")
+    server.respond(id, &response, false)?
+    server.send(id, body.length() > 0 ? body.asStr() : head.asStr(), true)?
+    return Result.Ok(true)
+}
+
+/// Serves the streams of one connection until it ends. It keeps one request at a time per stream in the order they end.
+fn serve(stream: Socket) -> Result<bool, HttpError> {
+    local server = Http2Connection(stream, Http2Role.Server)
+    local head = String()
+    local body = String()
+    while true {
+        local event = server.next()?
+        if event.isNone() { break }
+        switch event.unwrap() {
+            case H2Event.Request(id) {
+                local request = server.takeRequest(id).unwrap()
+                head = format("{} {}\n", &request.method.name(), &request.target)
+                body.clear()
+            }
+            case H2Event.Body(id) {
+                while server.read(id, &body, 16384)? > 0 { }
+            }
+            case H2Event.End(id) { answer(&server, id, &head, &body)? }
+            default { }
+        }
+    }
+    return Result.Ok(true)
+}
+
+/// One connection on its own thread; the argument is the file descriptor.
+fn connection(arg: *void) {
+    local fd = arg as usize as i32
+    local served = serve(Socket(fd))
+    if served.isErr() {
+        local e = served.unwrapErr()
+        local text = describe(&e)
+        println("{}", &text)
+    }
+    sysClose(fd)
+}
+
+@entry fn main() -> i32 {
+    local listener = sysTcpSocket()
+    if listener < 0 || sysTcpListen(listener, LOOPBACK, PORT) < 0 {
+        println("cannot listen on port {}", PORT)
+        return 1
+    }
+    defer sysClose(listener)
+    println("listening on http://127.0.0.1:{}", PORT)
+    while true {
+        local fd = sysTcpAccept(listener)
+        if fd < 0 { continue }
+        local thread = threadStart(connection, fd as usize as *void)
+    }
+    return 0
+}

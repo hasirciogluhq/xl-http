@@ -1,0 +1,72 @@
+// One stream of an HTTP/2 connection as a `ByteStream`: what a CONNECT or an extended CONNECT (RFC 8441) opened. It reads and
+// writes like the raw stream of an HTTP/1.1 upgrade, so a protocol above need not know which it got.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+from "../error" import HttpError
+from "../stream" import ByteStream
+from "connection" import Http2Connection
+
+/// Borrows the connection, which must outlive it. Reading drives the connection: events of other streams wait for `next`.
+export class H2Tunnel {
+    connection: *Http2Connection
+    id: u32
+
+    fn init(self, connection: *Http2Connection, id: u32) {
+        self.connection = connection
+        self.id = id
+    }
+
+    /// Ends this side; the peer reads the end of the stream.
+    fn close(self) -> Result<bool, HttpError> { return self.connection.send(self.id, "", true) }
+}
+
+/// The stream `id` as a `ByteStream`, once the request was accepted: a server after `respond` with a 2xx and `end` false, a
+/// client after the 2xx `Response` event and `takeResponse`. None for a stream that is no tunnel.
+export fn h2Tunnel(connection: *Http2Connection, id: u32) -> Option<H2Tunnel> {
+    if !connection.quieten(id) { return Option.None }
+    return Option.Some(H2Tunnel(connection, id))
+}
+
+fn codeOf(error: HttpError) -> i32 {
+    switch error {
+        case HttpError.Io(code) { return code }
+        default { return -1 }
+    }
+}
+
+impl ByteStream for H2Tunnel {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        while true {
+            local got = self.connection.read(self.id, into, max)
+            switch got {
+                // a stream that was reset is an error, not an end
+                case Result.Err(e) { return Result.Err(codeOf(e)) }
+                case Result.Ok(n) {
+                    if n > 0 || max == 0 || self.connection.hasEnded(self.id) { return Result.Ok(n) }
+                }
+            }
+            local stepped = self.connection.step()
+            if stepped.isErr() { return Result.Err(codeOf(stepped.unwrapErr())) }
+            if !stepped.unwrap() { return Result.Ok(0) }
+        }
+        return Result.Ok(0)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        if data.len == 0 { return Result.Ok(0) }
+        // wait for the peer to give room
+        while self.connection.sendRoom(self.id) == 0 {
+            if !self.connection.takesBody(self.id) { return Result.Ok(0) }
+            local stepped = self.connection.step()
+            if stepped.isErr() { return Result.Err(codeOf(stepped.unwrapErr())) }
+            if !stepped.unwrap() { return Result.Ok(0) }
+        }
+        local room = self.connection.sendRoom(self.id)
+        local n = data.len < room ? data.len : room
+        local sent = self.connection.send(self.id, data[0..n], false)
+        if sent.isErr() { return Result.Err(codeOf(sent.unwrapErr())) }
+        return Result.Ok(n)
+    }
+}

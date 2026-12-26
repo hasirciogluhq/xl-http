@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-http/compare/v0.1.0...v0.2.0) (2026-12-26)
+
+
+### Features
+
+* add HTTP/2 client and server connections with extended CONNECT ([f277931](https://github.com/hasirciogluhq/xl-http/commit/f27793167e3d95a00b498c56b72d90d84c6272c6))
+
 ## 0.1.0 (2026-12-26)
 
 

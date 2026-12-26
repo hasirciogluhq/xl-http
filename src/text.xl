@@ -2,6 +2,7 @@
 from "std/str/string" import String
 from "std/str/compare" import equalIgnoreCase
 from "std/collections/option" import Option
+from "std/collections/vec" import Vec
 from "std/testing/assert" import assert
 
 // The bytes of a `token` as two bit sets, for 0..63 and 64..127: a lookup without a table or a loop.
@@ -88,6 +89,43 @@ export fn listHas(list: str, token: str) -> bool {
     assert!(listHas("upgrade", "Upgrade"))
     assert!(!listHas("closed, x-close", "close"))
     assert!(!listHas("", "close"))
+}
+
+/// The members of a comma-separated list, without blanks around them and without empty ones. A comma inside a quoted string
+/// does not split. At most `most` members are given.
+export fn listMembers(list: str, most: usize) -> Vec<String> {
+    local out = Vec<String>()
+    local start: usize = 0
+    local quoted = false
+    local i: usize = 0
+    while i <= list.len && out.length() < most {
+        if i < list.len && quoted && list[i] == b'\\' {
+            i += 2
+            continue
+        }
+        if i < list.len && list[i] == b'"' { quoted = !quoted }
+        if i >= list.len || list[i] == b',' && !quoted {
+            local member = trimOws(list[start..(i < list.len ? i : list.len)])
+            if member.len > 0 { out.push(String(member)) }
+            start = i + 1
+        }
+        i++
+    }
+    if i > list.len && start <= list.len && out.length() < most {
+        local member = trimOws(list[start..list.len])
+        if member.len > 0 { out.push(String(member)) }
+    }
+    return out
+}
+
+@test fn aListSplitsOutsideQuotesOnly() {
+    local members = listMembers(" a ,, \"b,c\", d=\"e\\\",f\" ,g", 10)
+    assert!(members.length() == 4)
+    assert!(members.get(0).equals("a") && members.get(1).equals("\"b,c\""))
+    assert!(members.get(2).equals("d=\"e\\\",f\"") && members.get(3).equals("g"))
+    assert!(listMembers("a,b,c", 2).length() == 2)
+    assert!(listMembers("", 2).length() == 0)
+    assert!(listMembers("\"open", 2).length() == 1 && listMembers("\"a\\", 2).length() == 1)
 }
 
 /// A run of ASCII digits as a number. None for an empty text, any other byte, or a number over `u64`.

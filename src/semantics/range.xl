@@ -1,0 +1,190 @@
+// Byte ranges (RFC 9110 section 14): the `Range` request field and `Content-Range`. Many small or overlapping ranges are a
+// known way to make a server do much work for a short request (CVE-2011-3192), so their number is bounded and they are joined.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/str/fmtspec" import format
+from "std/testing/assert" import assert
+from "../text" import parseDecimal, trimOws, listMembers
+
+/// One range as it was asked for.
+export enum RangeSpec {
+    /// `first-last`, both included.
+    Between(u64, u64)
+    /// `first-`
+    From(u64)
+    /// `-length`: the last bytes.
+    Suffix(u64)
+}
+
+/// The bytes `first` to `last` of a representation, both included.
+export struct ByteRange {
+    first: u64
+    last: u64
+}
+
+/// The ranges of a `Range` value in bytes. None when it is to be ignored: another unit, a broken range, or more than
+/// `most` of them.
+export fn parseRange(value: *String, most: usize) -> Option<Vec<RangeSpec>> {
+    local text = trimOws(value.asStr())
+    if text.len < 6 || text[0..6] != "bytes=" { return Option.None }
+    local members = listMembers(text[6..text.len], most + 1)
+    if members.isEmpty() || members.length() > most { return Option.None }
+    local out = Vec<RangeSpec>()
+    for member in members {
+        local dash = member.find("-")
+        if dash < 0 { return Option.None }
+        local at = dash as usize
+        local head = member.asStr()[0..at]
+        local tail = member.asStr()[at + 1..member.length()]
+        if head.len == 0 {
+            local n = parseDecimal(tail)
+            if n.isNone() { return Option.None }
+            out.push(RangeSpec.Suffix(n.unwrap()))
+            continue
+        }
+        local first = parseDecimal(head)
+        if first.isNone() { return Option.None }
+        if tail.len == 0 {
+            out.push(RangeSpec.From(first.unwrap()))
+            continue
+        }
+        local last = parseDecimal(tail)
+        if last.isNone() || last.unwrapOr(0) < first.unwrapOr(0) { return Option.None }
+        out.push(RangeSpec.Between(first.unwrap(), last.unwrap()))
+    }
+    return Option.Some(out)
+}
+
+/// The parts of a representation of `length` bytes that the ranges name, in order and without overlap. Empty means that
+/// none can be satisfied: status 416.
+export fn resolveRanges(specs: *Vec<RangeSpec>, length: u64) -> Vec<ByteRange> {
+    local out = Vec<ByteRange>()
+    if length == 0 { return out }
+    for spec in *specs {
+        local first: u64 = 0
+        local last = length - 1
+        switch *spec {
+            case RangeSpec.Between(a, b) {
+                first = a
+                if b < last { last = b }
+            }
+            case RangeSpec.From(a) { first = a }
+            case RangeSpec.Suffix(n) {
+                if n == 0 { continue }
+                first = n < length ? length - n : 0
+            }
+        }
+        if first >= length { continue }
+        // Keep the list sorted and join what overlaps or touches.
+        local next = Vec<ByteRange>()
+        local placed = false
+        local add = ByteRange { first: first, last: last }
+        for r in out {
+            if r.last + 1 < add.first {
+                next.push(*r)
+            } else if add.last + 1 < r.first {
+                if !placed {
+                    next.push(add)
+                    placed = true
+                }
+                next.push(*r)
+            } else {
+                if r.first < add.first { add.first = r.first }
+                if r.last > add.last { add.last = r.last }
+            }
+        }
+        if !placed { next.push(add) }
+        out = next
+    }
+    return out
+}
+
+/// The `Content-Range` of a part: "bytes 0-499/1234".
+export fn contentRange(part: ByteRange, length: u64) -> String {
+    return format("bytes {}-{}/{}", part.first, part.last, length)
+}
+
+/// The `Content-Range` of status 416: "bytes */1234".
+export fn unsatisfiedRange(length: u64) -> String { return format("bytes */{}", length) }
+
+/// A received `Content-Range`: the part, None for `*`, and the whole length, None for `*`.
+export struct ContentRange {
+    part: Option<ByteRange>
+    length: Option<u64>
+}
+
+export fn parseContentRange(value: *String) -> Option<ContentRange> {
+    local text = trimOws(value.asStr())
+    if text.len < 6 || text[0..6] != "bytes " { return Option.None }
+    local slash: usize = 6
+    while slash < text.len && text[slash] != b'/' { slash++ }
+    if slash == text.len { return Option.None }
+    local whole = text[slash + 1..text.len]
+    local length = parseDecimal(whole)
+    if length.isNone() && whole != "*" { return Option.None }
+    local span = text[6..slash]
+    if span == "*" {
+        if length.isNone() { return Option.None }
+        return Option.Some(ContentRange { part: Option.None, length: length })
+    }
+    local dash: usize = 0
+    while dash < span.len && span[dash] != b'-' { dash++ }
+    if dash == span.len { return Option.None }
+    local first = parseDecimal(span[0..dash])
+    local last = parseDecimal(span[dash + 1..span.len])
+    if first.isNone() || last.isNone() || last.unwrapOr(0) < first.unwrapOr(0) { return Option.None }
+    if length.isSome() && last.unwrapOr(0) >= length.unwrapOr(0) { return Option.None }
+    local part = ByteRange { first: first.unwrap(), last: last.unwrap() }
+    return Option.Some(ContentRange { part: Option.Some(part), length: length })
+}
+
+#if test
+/// The resolved ranges of `value` for `length` bytes as "a-b,c-d", or "ignored".
+fn resolved(value: str, length: u64) -> String {
+    local specs = parseRange(&String(value), 8)
+    if specs.isNone() { return String("ignored") }
+    local list = specs.unwrap()
+    local out = String()
+    for r in resolveRanges(&list, length) {
+        if out.length() > 0 { out.push(b',') }
+        out.append(format("{}-{}", r.first, r.last))
+    }
+    return out
+}
+
+@test fn theThreeFormsResolveAgainstTheLength() {
+    assert!(resolved("bytes=0-499", 1000).equals("0-499"))
+    assert!(resolved("bytes=500-", 1000).equals("500-999"))
+    assert!(resolved("bytes=-200", 1000).equals("800-999"))
+    assert!(resolved("bytes=-2000", 1000).equals("0-999"))
+    assert!(resolved("bytes=900-5000", 1000).equals("900-999"))
+    assert!(resolved("bytes=1000-", 1000).equals(""))
+    assert!(resolved("bytes=-0", 1000).equals(""))
+    assert!(resolved("bytes=0-0", 0).equals(""))
+}
+
+@test fn overlappingRangesAreJoined() {
+    assert!(resolved("bytes=50-60, 0-9, 5-20, 21-30", 100).equals("0-30,50-60"))
+    assert!(resolved("bytes=0-,0-,0-", 100).equals("0-99"))
+    assert!(resolved("bytes=40-50,10-20,0-99", 100).equals("0-99"))
+}
+
+@test fn aBrokenOrGreedyRangeIsIgnored() {
+    for bad in ["items=0-1", "bytes=", "bytes=a-b", "bytes=5-4", "bytes=1", "bytes=--1", "bytes=0-18446744073709551616",
+        "bytes=0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8"] {
+        assert!(resolved(*bad, 100).equals("ignored"))
+    }
+}
+
+@test fn contentRangeIsWrittenAndRead() {
+    assert!(contentRange(ByteRange { first: 0, last: 9 }, 20).equals("bytes 0-9/20"))
+    assert!(unsatisfiedRange(20).equals("bytes */20"))
+    local part = parseContentRange(&String("bytes 0-9/*")).unwrap()
+    assert!(part.part.isSome() && part.length.isNone())
+    assert!(parseContentRange(&String("bytes */20")).unwrap().length.unwrapOr(0) == 20)
+    for bad in ["bytes 9-0/20", "bytes 0-20/20", "bytes */*", "bytes 0-9", "0-9/20"] {
+        assert!(parseContentRange(&String(*bad)).isNone())
+    }
+}
+#endif

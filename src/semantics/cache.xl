@@ -1,0 +1,110 @@
+// `Cache-Control` (RFC 9111 section 5.2), read into its directives. Storing and reusing responses is not done here.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+from "../text" import trimOws, listMembers
+from "../headers" import Headers
+
+define MAX_DIRECTIVES = 64
+define MAX_SECONDS = 2147483648         // section 1.2.2: larger values count as this
+
+/// The directives of a request or a response. A number is None when its directive is absent.
+export struct CacheControl {
+    noCache: bool
+    noStore: bool
+    noTransform: bool
+    onlyIfCached: bool
+    mustRevalidate: bool
+    proxyRevalidate: bool
+    mustUnderstand: bool
+    isPublic: bool
+    isPrivate: bool
+    immutable: bool
+    maxAge: Option<u64>
+    sharedMaxAge: Option<u64>
+    minFresh: Option<u64>
+    /// `max-stale` without a number accepts any staleness and gives the largest value.
+    maxStale: Option<u64>
+    staleWhileRevalidate: Option<u64>
+    staleIfError: Option<u64>
+}
+
+/// The seconds of a directive, quoted or not; None when they are no digits.
+fn secondsOf(text: str) -> Option<u64> {
+    local value = text
+    if value.len >= 2 && value[0] == b'"' && value[value.len - 1] == b'"' { value = value[1..value.len - 1] }
+    if value.len == 0 { return Option.None }
+    local seconds: u64 = 0
+    for b in value {
+        if b < b'0' || b > b'9' { return Option.None }
+        if seconds < MAX_SECONDS { seconds = seconds * 10 + (b - b'0') as u64 }
+    }
+    return Option.Some(seconds < MAX_SECONDS ? seconds : MAX_SECONDS)
+}
+
+/// The smaller of two limits: of repeated directives the most restrictive counts (section 4.2.1).
+fn tighter(old: Option<u64>, value: u64) -> Option<u64> {
+    return old.isSome() && old.unwrapOr(0) < value ? old : Option.Some(value)
+}
+
+/// All `Cache-Control` fields of a message. Unknown directives are skipped; a number that cannot be read counts as 0, which
+/// makes a response stale at once.
+export fn parseCacheControl(headers: *Headers) -> CacheControl {
+    local c = CacheControl {
+        noCache: false, noStore: false, noTransform: false, onlyIfCached: false, mustRevalidate: false,
+        proxyRevalidate: false, mustUnderstand: false, isPublic: false, isPrivate: false, immutable: false,
+        maxAge: Option.None, sharedMaxAge: Option.None, minFresh: Option.None, maxStale: Option.None,
+        staleWhileRevalidate: Option.None, staleIfError: Option.None,
+    }
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase("Cache-Control") { continue }
+        for member in listMembers(field.value.asStr(), MAX_DIRECTIVES) {
+            local equals = member.find("=")
+            local at = equals < 0 ? member.length() : equals as usize
+            local name = String(trimOws(member.asStr()[0..at])).toLowerAscii()
+            local argument = equals < 0 ? "" : trimOws(member.asStr()[at + 1..member.length()])
+            local seconds = secondsOf(argument).unwrapOr(0)
+            switch name.asStr() {
+                case "no-cache" { c.noCache = true }
+                case "no-store" { c.noStore = true }
+                case "no-transform" { c.noTransform = true }
+                case "only-if-cached" { c.onlyIfCached = true }
+                case "must-revalidate" { c.mustRevalidate = true }
+                case "proxy-revalidate" { c.proxyRevalidate = true }
+                case "must-understand" { c.mustUnderstand = true }
+                case "public" { c.isPublic = true }
+                case "private" { c.isPrivate = true }
+                case "immutable" { c.immutable = true }
+                case "max-age" { c.maxAge = tighter(c.maxAge, seconds) }
+                case "s-maxage" { c.sharedMaxAge = tighter(c.sharedMaxAge, seconds) }
+                case "min-fresh" { c.minFresh = Option.Some(seconds) }
+                case "max-stale" { c.maxStale = tighter(c.maxStale, equals < 0 ? MAX_SECONDS : seconds) }
+                case "stale-while-revalidate" { c.staleWhileRevalidate = tighter(c.staleWhileRevalidate, seconds) }
+                case "stale-if-error" { c.staleIfError = tighter(c.staleIfError, seconds) }
+                default { }
+            }
+        }
+    }
+    return c
+}
+
+#if test
+fn directives(value: str) -> CacheControl {
+    local headers = Headers()
+    headers.add("Cache-Control", value)
+    return parseCacheControl(&headers)
+}
+
+@test fn directivesAreReadWithoutCase() {
+    local c = directives("No-Cache, private=\"set-cookie, x\", MAX-AGE=\"60\", s-maxage=5, unknown=1")
+    assert!(c.noCache && c.isPrivate && !c.noStore && !c.isPublic)
+    assert!(c.maxAge.unwrapOr(0) == 60 && c.sharedMaxAge.unwrapOr(0) == 5 && c.maxStale.isNone())
+}
+
+@test fn theMostRestrictiveNumberCounts() {
+    assert!(directives("max-age=60, max-age=5, max-age=90").maxAge.unwrapOr(1) == 5)
+    assert!(directives("max-age=junk").maxAge.unwrapOr(1) == 0)
+    assert!(directives("max-age=999999999999999999999").maxAge.unwrapOr(0) == 2147483648)
+    assert!(directives("max-stale").maxStale.unwrapOr(0) == 2147483648)
+}
+#endif

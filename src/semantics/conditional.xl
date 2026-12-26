@@ -1,0 +1,195 @@
+// Conditional requests (RFC 9110 section 13): entity tags and the order in which a server evaluates the preconditions.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+from "../text" import trimOws, listMembers
+from "../headers" import Headers
+from "../method" import Method, methodText
+from "../date" import parseHttpDate
+
+define MAX_TAGS = 256       // of one field
+
+export class EntityTag {
+    weak: bool
+    tag: String             // without the quotes
+
+    fn init(self, weak: bool, tag: String) {
+        self.weak = weak
+        self.tag = tag
+    }
+
+    /// `"tag"` or `W/"tag"`.
+    static fn parse(text: *String) -> Option<EntityTag> {
+        local value = trimOws(text.asStr())
+        local weak = value.len >= 2 && value[0..2] == "W/"
+        if weak { value = value[2..value.len] }
+        if value.len < 2 || value[0] != b'"' || value[value.len - 1] != b'"' { return Option.None }
+        local inner = value[1..value.len - 1]
+        for b in inner {
+            if b == b'"' || b <= 32 || b == 127 { return Option.None }
+        }
+        return Option.Some(EntityTag(weak, String(inner)))
+    }
+
+    /// The value of an `ETag` field.
+    fn toString(self) -> String {
+        local out = String(self.weak ? "W/\"" : "\"")
+        out.append(&self.tag)
+        out.push(b'"')
+        return out
+    }
+
+    /// Equal by the strong comparison: neither is weak (section 8.8.3.2).
+    fn matchesStrongly(self, other: *EntityTag) -> bool { return !self.weak && !other.weak && self.tag.equals(&other.tag) }
+
+    /// Equal by the weak comparison.
+    fn matchesWeakly(self, other: *EntityTag) -> bool { return self.tag.equals(&other.tag) }
+}
+
+/// Whether one of the tags of the fields `name` is `current`; "*" stands for any current representation.
+fn listed(headers: *Headers, name: str, current: *Option<EntityTag>, strong: bool) -> bool {
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase(name) { continue }
+        for member in listMembers(field.value.asStr(), MAX_TAGS) {
+            if member.equals("*") {
+                if current.isSome() { return true }
+                continue
+            }
+            local tag = EntityTag.parse(member)
+            switch tag {
+                case Option.None { }
+                case Option.Some(asked) {
+                    switch *current {
+                        case Option.None { }
+                        case Option.Some(own) {
+                            if strong ? asked.matchesStrongly(&own) : asked.matchesWeakly(&own) { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+export enum Precondition: u8 {
+    /// Carry out the method.
+    Proceed
+    /// Answer 304: the client has the current representation.
+    NotModified
+    /// Answer 412.
+    Failed
+}
+
+/// Which answer the conditional fields of a request ask for, evaluated in the order of section 13.2.2. `current` is the
+/// entity tag and `modified` the last modification of the selected representation, None when there is none. `year` is the
+/// current year, for dates with two digits. `If-Range` is `rangeApplies`.
+export fn evaluatePreconditions(method: *Method, headers: *Headers, current: *Option<EntityTag>, modified: Option<i64>,
+    year: i64) -> Precondition {
+    local safe = methodText(method) == "GET" || methodText(method) == "HEAD"
+    if headers.has("If-Match") {
+        if !listed(headers, "If-Match", current, true) { return Precondition.Failed }
+    } else if modified.isSome() {
+        local since = dateOf(headers, "If-Unmodified-Since", year)
+        if since.isSome() && modified.unwrapOr(0) > since.unwrapOr(0) { return Precondition.Failed }
+    }
+    if headers.has("If-None-Match") {
+        if listed(headers, "If-None-Match", current, false) { return safe ? Precondition.NotModified : Precondition.Failed }
+    } else if safe && modified.isSome() {
+        local since = dateOf(headers, "If-Modified-Since", year)
+        if since.isSome() && modified.unwrapOr(0) <= since.unwrapOr(0) { return Precondition.NotModified }
+    }
+    return Precondition.Proceed
+}
+
+/// The date of a field that stands once and holds a valid date; None makes the field count as absent.
+fn dateOf(headers: *Headers, name: str, year: i64) -> Option<i64> {
+    if headers.count(name) != 1 { return Option.None }
+    local value = headers.get(name).unwrap()
+    return parseHttpDate(&value, year)
+}
+
+/// Whether the `Range` of a GET is to be applied: there is no `If-Range`, or it names the current representation
+/// (section 13.1.5). A weak tag never does.
+export fn rangeApplies(headers: *Headers, current: *Option<EntityTag>, modified: Option<i64>, year: i64) -> bool {
+    local condition = headers.get("If-Range")
+    if condition.isNone() { return true }
+    local value = condition.unwrap()
+    local tag = EntityTag.parse(&value)
+    switch tag {
+        case Option.Some(asked) {
+            switch *current {
+                case Option.Some(own) { return asked.matchesStrongly(&own) }
+                case Option.None { return false }
+            }
+        }
+        case Option.None {
+            local date = parseHttpDate(&value, year)
+            return date.isSome() && modified.isSome() && date.unwrapOr(0) == modified.unwrapOr(1)
+        }
+    }
+}
+
+#if test
+/// The answer for a representation tagged "v2" and modified at 784111777, with one conditional field.
+fn answer(method: Method, name: str, value: str) -> Precondition {
+    local headers = Headers()
+    headers.add(name, value)
+    local current: Option<EntityTag> = Option.Some(EntityTag(false, String("v2")))
+    return evaluatePreconditions(&method, &headers, &current, Option.Some(784111777), 2026)
+}
+
+const BEFORE = "Sun, 06 Nov 1994 08:49:36 GMT"
+const SAME = "Sun, 06 Nov 1994 08:49:37 GMT"
+
+@test fn ifMatchNeedsTheStrongTag() {
+    assert!(answer(Method.Put, "If-Match", "\"v1\", \"v2\"") == Precondition.Proceed)
+    assert!(answer(Method.Put, "If-Match", "*") == Precondition.Proceed)
+    assert!(answer(Method.Put, "If-Match", "W/\"v2\"") == Precondition.Failed)
+    assert!(answer(Method.Put, "If-Match", "\"v1\"") == Precondition.Failed)
+}
+
+@test fn ifNoneMatchSparesTheBodyOfAGet() {
+    assert!(answer(Method.Get, "If-None-Match", "W/\"v2\"") == Precondition.NotModified)
+    assert!(answer(Method.Head, "If-None-Match", "*") == Precondition.NotModified)
+    assert!(answer(Method.Put, "If-None-Match", "*") == Precondition.Failed)
+    assert!(answer(Method.Get, "If-None-Match", "\"v1\"") == Precondition.Proceed)
+}
+
+@test fn theDatesCountWhenNoTagIsAsked() {
+    assert!(answer(Method.Get, "If-Modified-Since", SAME) == Precondition.NotModified)
+    assert!(answer(Method.Get, "If-Modified-Since", BEFORE) == Precondition.Proceed)
+    assert!(answer(Method.Post, "If-Modified-Since", SAME) == Precondition.Proceed)
+    assert!(answer(Method.Put, "If-Unmodified-Since", BEFORE) == Precondition.Failed)
+    assert!(answer(Method.Put, "If-Unmodified-Since", SAME) == Precondition.Proceed)
+    assert!(answer(Method.Get, "If-Modified-Since", "yesterday") == Precondition.Proceed)
+}
+
+@test fn nothingMatchesWithoutARepresentation() {
+    local headers = Headers()
+    headers.add("If-Match", "*")
+    local none: Option<EntityTag> = Option.None
+    local put = Method.Put
+    assert!(evaluatePreconditions(&put, &headers, &none, Option.None, 2026) == Precondition.Failed)
+}
+
+@test fn aRangeAppliesOnlyToTheSameRepresentation() {
+    local current: Option<EntityTag> = Option.Some(EntityTag(false, String("v2")))
+    local headers = Headers()
+    assert!(rangeApplies(&headers, &current, Option.Some(784111777), 2026))
+    for value in ["\"v2\"", SAME] {
+        headers.set("If-Range", *value)
+        assert!(rangeApplies(&headers, &current, Option.Some(784111777), 2026))
+    }
+    for value in ["W/\"v2\"", "\"v1\"", BEFORE, "junk"] {
+        headers.set("If-Range", *value)
+        assert!(!rangeApplies(&headers, &current, Option.Some(784111777), 2026))
+    }
+}
+
+@test fn anEntityTagIsQuoted() {
+    assert!(EntityTag.parse(&String("W/\"a\"")).unwrap().toString().equals("W/\"a\""))
+    for bad in ["", "a", "\"a", "\"a\"b\"", "\"a b\"", "w/\"a\""] { assert!(EntityTag.parse(&String(*bad)).isNone()) }
+}
+#endif

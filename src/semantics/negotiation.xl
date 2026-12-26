@@ -1,0 +1,151 @@
+// Content negotiation (RFC 9110 section 12): which of the offered representations the `Accept` fields prefer.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+from "../text" import trimOws, listMembers
+
+define MAX_MEMBERS = 64     // of an Accept field; more are not looked at
+define FULL = 1000          // q=1 in thousandths
+
+/// The name of a member and its weight in thousandths. A broken weight counts as 0.
+struct Weighted {
+    name: String
+    weight: u32
+}
+
+/// `q=0.5` in thousandths.
+fn weightOf(text: str) -> u32 {
+    if text.len == 0 || text[0] != b'0' && text[0] != b'1' { return 0 }
+    local value: u32 = (text[0] - b'0') as u32 * FULL
+    if text.len == 1 { return value }
+    if text[1] != b'.' || text.len > 5 { return 0 }
+    local scale: u32 = 100
+    for i in 2..text.len {
+        if text[i] < b'0' || text[i] > b'9' { return 0 }
+        value += (text[i] - b'0') as u32 * scale
+        scale /= 10
+    }
+    return value > FULL ? 0 : value
+}
+
+fn weighted(header: *String) -> Vec<Weighted> {
+    local out = Vec<Weighted>()
+    for member in listMembers(header.asStr(), MAX_MEMBERS) {
+        local parts = member.split(";")
+        local weight: u32 = FULL
+        for part, i in parts {
+            if i == 0 { continue }
+            local text = trimOws(part.asStr())
+            if text.len >= 2 && (text[0] == b'q' || text[0] == b'Q') && text[1] == b'=' { weight = weightOf(text[2..text.len]) }
+        }
+        out.push(Weighted { name: String(trimOws(parts.get(0).asStr())), weight: weight })
+    }
+    return out
+}
+
+/// How exactly `range` names `offer`, 0 when it does not.
+enum Kind: u8 { MediaType, Language, Token }
+
+fn precision(kind: Kind, range: *String, offer: *String) -> u32 {
+    if range.equalsIgnoreCase(offer.asStr()) { return 3 }
+    switch kind {
+        case Kind.MediaType {
+            if range.equals("*/*") { return 1 }
+            local slash = range.find("/")
+            if slash <= 0 || !range.endsWith("/*") { return 0 }
+            local at = slash as usize + 1
+            if offer.length() < at { return 0 }
+            return offer.slice(0, at).equalsIgnoreCase(range.asStr()[0..at]) ? 2 : 0
+        }
+        case Kind.Language {
+            if range.equals("*") { return 1 }
+            // "en" names "en-US" (RFC 4647 section 3.3.1).
+            local n = range.length()
+            if offer.length() <= n || offer.at(n) != b'-' { return 0 }
+            return offer.slice(0, n).equalsIgnoreCase(range.asStr()) ? 2 : 0
+        }
+        case Kind.Token { return range.equals("*") ? 1 : 0 }
+    }
+}
+
+/// The index of the offer with the highest weight, the first of equals; each offer takes the weight of the member that names
+/// it most exactly. None when nothing is acceptable.
+fn choose(kind: Kind, header: *String, offers: *Vec<String>) -> Option<usize> {
+    local members = weighted(header)
+    local best: u32 = 0
+    local chosen: Option<usize> = Option.None
+    for offer, i in *offers {
+        local exact: u32 = 0
+        local weight: u32 = 0
+        for member in members {
+            local p = precision(kind, &member.name, offer)
+            if p > exact {
+                exact = p
+                weight = member.weight
+            }
+        }
+        // `identity` is acceptable unless it is excluded (section 12.5.3), after everything that was asked for.
+        if exact == 0 && kind == Kind.Token && offer.equalsIgnoreCase("identity") { weight = 1 }
+        if weight > best {
+            best = weight
+            chosen = Option.Some(i)
+        }
+    }
+    return chosen
+}
+
+/// For `Accept`: offers are media types such as "text/html". An empty field accepts the first.
+export fn preferredMediaType(accept: *String, offers: *Vec<String>) -> Option<usize> {
+    if accept.length() == 0 { return offers.isEmpty() ? Option.None : Option.Some(0) }
+    return choose(Kind.MediaType, accept, offers)
+}
+
+/// For `Accept-Language`: offers are language tags.
+export fn preferredLanguage(accept: *String, offers: *Vec<String>) -> Option<usize> {
+    if accept.length() == 0 { return offers.isEmpty() ? Option.None : Option.Some(0) }
+    return choose(Kind.Language, accept, offers)
+}
+
+/// For `Accept-Encoding` (offers include "identity") and `Accept-Charset`.
+export fn preferredToken(accept: *String, offers: *Vec<String>) -> Option<usize> { return choose(Kind.Token, accept, offers) }
+
+#if test
+fn offered(list: str) -> Vec<String> {
+    local all = String(list)
+    return all.split(" ")
+}
+
+@test fn theHeaviestOfferWins() {
+    local offers = offered("text/html application/json")
+    assert!(preferredMediaType(&String("text/html;q=0.5, application/json"), &offers).unwrap() == 1)
+    assert!(preferredMediaType(&String("text/*, application/json;q=0.9"), &offers).unwrap() == 0)
+    assert!(preferredMediaType(&String("*/*"), &offers).unwrap() == 0)
+    assert!(preferredMediaType(&String(""), &offers).unwrap() == 0)
+    assert!(preferredMediaType(&String("image/png"), &offers).isNone())
+}
+
+@test fn theMostExactMemberDecides() {
+    local offers = offered("text/plain text/html")
+    assert!(preferredMediaType(&String("text/*;q=0.8, text/plain;q=0"), &offers).unwrap() == 1)
+}
+
+@test fn aWeightIsThousandthsUpToOne() {
+    assert!(weightOf("1") == 1000 && weightOf("0.5") == 500 && weightOf("0.001") == 1 && weightOf("1.000") == 1000)
+    for bad in ["", "2", "1.5", "0.0001", "-1", ".5", "0,5"] { assert!(weightOf(*bad) == 0) }
+}
+
+@test fn aLanguageRangeCoversItsSubtags() {
+    local offers = offered("fr en-US")
+    assert!(preferredLanguage(&String("en, fr;q=0.5"), &offers).unwrap() == 1)
+    assert!(preferredLanguage(&String("e"), &offers).isNone())
+}
+
+@test fn identityStaysUnlessRefused() {
+    local offers = offered("br identity")
+    assert!(preferredToken(&String("gzip"), &offers).unwrap() == 1)
+    assert!(preferredToken(&String("br, gzip"), &offers).unwrap() == 0)
+    assert!(preferredToken(&String("identity;q=0"), &offers).isNone())
+    assert!(preferredToken(&String("*;q=0"), &offers).isNone())
+}
+#endif

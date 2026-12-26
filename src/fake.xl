@@ -1,6 +1,7 @@
 // An in-memory `ByteStream` for the tests: it gives out a prepared input in pieces and keeps what is written.
 #if test
 from "std/str/string" import String
+from "std/collections/result" import Result
 from "stream" import ByteStream
 
 export class FakeStream {
@@ -8,10 +9,11 @@ export class FakeStream {
     at: usize               // the next byte of `input` to give out
     step: usize             // most bytes of one read
     cut: usize              // no read passes this offset of `input`: the input arrives in two parts
-    failWith: isize         // what a read gives after the input: 0 is the end of the stream
+    failWith: i32           // the code a read gives after the input; 0: the stream just ends
     output: String
     writeStep: usize        // most bytes of one write
     writeLimit: usize       // bytes accepted before writes fail with -2
+    writes: usize           // calls of `write`
 
     fn init(self, input: str) {
         self.input = String(input)
@@ -22,6 +24,7 @@ export class FakeStream {
         self.output = String()
         self.writeStep = 1048576
         self.writeLimit = 1073741824
+        self.writes = 0
     }
 
     /// Appends more input, as if the peer had sent it.
@@ -36,23 +39,27 @@ export class FakeStream {
 }
 
 impl ByteStream for FakeStream {
-    fn read(self, into: *String, max: usize) -> isize {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
         local n = self.input.length() - self.at
-        if n == 0 { return self.failWith }
+        if n == 0 {
+            if self.failWith != 0 { return Result.Err(self.failWith) }
+            return Result.Ok(0)
+        }
         if n > max { n = max }
         if n > self.step { n = self.step }
         if self.at < self.cut && n > self.cut - self.at { n = self.cut - self.at }
         into.append(self.input.asStr()[self.at..self.at + n])
         self.at += n
-        return n as isize
+        return Result.Ok(n)
     }
 
-    fn write(self, data: str) -> isize {
-        if self.output.length() >= self.writeLimit { return -2 }
+    fn write(self, data: str) -> Result<usize, i32> {
+        self.writes++
+        if self.output.length() >= self.writeLimit { return Result.Err(-2) }
         local n = data.len < self.writeStep ? data.len : self.writeStep
         if n > self.writeLimit - self.output.length() { n = self.writeLimit - self.output.length() }
         self.output.append(data[0..n])
-        return n as isize
+        return Result.Ok(n)
     }
 }
 #endif

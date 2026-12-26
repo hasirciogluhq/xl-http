@@ -1,4 +1,4 @@
 [package]
-name = "xl-http"
+name = "github.com/hasirciogluhq/xl-http"
 description = "HTTP/1.1 types and connections over any byte stream, with no sockets of its own"
 root = "src"

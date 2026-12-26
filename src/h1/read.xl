@@ -326,7 +326,6 @@ fn bodyOf(input: str, framing: Framing, step: usize, bounds: Limits) -> String {
 }
 
 fn chunked(input: str) -> String { return bodyOf(input, Framing.Chunked, 1048576, limits(1000000)) }
-#endif
 
 @test fn aChunkedBodyArrivesInAnyPieces() {
     local input = "4\r\nWiki\r\n5;x=1\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-T: 1\r\n\r\n"
@@ -439,3 +438,4 @@ fn chunked(input: str) -> String { return bodyOf(input, Framing.Chunked, 1048576
     local b = Wire(many)
     assert!(readRequestHead(&b, &bounds).isErr())
 }
+#endif

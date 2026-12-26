@@ -1,0 +1,125 @@
+// A program that has xl-http as a dependency and uses what index.xl exports, as a user does. It is built and run by
+// test/run.sh: what only compiles inside the package, such as a name that a test build brings in, fails here.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/io" import println
+from "github.com/hasirciogluhq/xl-http" import HttpError, describe, statusFor, Method, reasonPhrase, httpDate, parseHttpDate,
+    Field, Headers, Url, Version, BodySize, Request, Response, ByteStream, Upgraded, RangeSpec, ByteRange, ContentRange,
+    parseRange, resolveRanges, contentRange, unsatisfiedRange, parseContentRange, EntityTag, Precondition,
+    evaluatePreconditions, rangeApplies, preferredMediaType, preferredLanguage, preferredToken, CacheControl,
+    parseCacheControl, Limits, ClientConnection, ServerConnection
+
+/// Gives `input` and keeps what is written.
+class Memory {
+    input: String
+    at: usize
+    output: String
+
+    fn init(self, input: String) {
+        self.input = input
+        self.at = 0
+        self.output = String()
+    }
+}
+
+impl ByteStream for Memory {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local left = self.input.length() - self.at
+        local n = left < max ? left : max
+        into.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        self.output.append(data)
+        return Result.Ok(data.len)
+    }
+}
+
+/// The request a client sends for `url`, as bytes.
+fn requestBytes(url: *String) -> Result<String, HttpError> {
+    local parsed = Url.parse(url)?
+    local request = Request.forUrl(Method.Post, &parsed)
+    request.headers.add("Accept", "text/plain")
+    local stream = Memory(String())
+    local client = ClientConnection(stream)
+    client.start(&request, BodySize.Length(2))?
+    client.write("hi")?
+    client.finish()?
+    return Result.Ok(stream.output.clone())
+}
+
+/// What a server answers to those bytes.
+fn responseBytes(input: String) -> Result<String, HttpError> {
+    local stream = Memory(input)
+    local server = ServerConnection(stream)
+    server.sendDate = false
+    local next = server.readRequest()?
+    if next.isNone() { return Result.Err(HttpError.Closed) }
+    local body = server.readAll(64)?
+    local response = Response(200)
+    server.respond(&response, &body)?
+    local upgraded = server.upgrade()
+    if upgraded.isSome() { return Result.Err(HttpError.Unusable) }
+    return Result.Ok(stream.output.clone())
+}
+
+fn roundTrip() -> Result<String, HttpError> {
+    local url = String("http://example.com/items")
+    local answer = responseBytes(requestBytes(&url)?)?
+    local stream = Memory(answer)
+    local client = ClientConnection(stream)
+    local request = Request(Method.Post, "/items")
+    request.headers.add("Host", "example.com")
+    local response = client.send(&request, "hi")?
+    local body = client.readAll(64)?
+    if !response.ok() { return Result.Err(HttpError.Unusable) }
+    return Result.Ok(body)
+}
+
+/// The helpers of RFC 9110 and 9111, called once each.
+fn helpers() -> bool {
+    local headers = Headers()
+    headers.add("Cache-Control", "max-age=5")
+    local value = String("bytes=0-1")
+    local specs = parseRange(&value, 4)
+    if specs.isNone() { return false }
+    local list = specs.unwrap()
+    local parts = resolveRanges(&list, 10)
+    local part = *parts.get(0)
+    local written = contentRange(part, 10)
+    local none: Option<EntityTag> = Option.None
+    local get = Method.Get
+    local decided = evaluatePreconditions(&get, &headers, &none, Option.None, 2026)
+    local offers = Vec<String>()
+    offers.push(String("text/plain"))
+    local accept = String("*/*")
+    local date = httpDate(0)
+    return parseContentRange(&written).isSome() && unsatisfiedRange(1).length() > 0 &&
+        decided == Precondition.Proceed && rangeApplies(&headers, &none, Option.None, 2026) &&
+        preferredMediaType(&accept, &offers).isSome() && preferredLanguage(&accept, &offers).isNone() &&
+        preferredToken(&accept, &offers).isNone() && parseCacheControl(&headers).maxAge.isSome() &&
+        parseHttpDate(&date, 2026).isSome() && reasonPhrase(200).len > 0
+}
+
+@entry fn main() -> i32 {
+    local result = roundTrip()
+    switch result {
+        case Result.Err(e) {
+            local text = describe(&e)
+            println("consumer failed: {} {}", &text, statusFor(&e))
+            return 1
+        }
+        case Result.Ok(body) {
+            if !body.equals("hi") || !helpers() {
+                println("consumer failed: wrong answer")
+                return 1
+            }
+            println("consumer ok")
+            return 0
+        }
+    }
+}

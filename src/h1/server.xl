@@ -2,6 +2,7 @@
 // the reader and the writer; it does not know sockets or TLS.
 from "std/str/string" import String
 from "std/collections/option" import Option
+from "std/testing/assert" import assert
 from "std/collections/result" import Result
 from "std/sys" import sysClockSeconds
 from "../error" import HttpError, statusFor, refused, isStreamFailure
@@ -333,7 +334,6 @@ export class ServerConnection {
 }
 
 #if test
-from "std/testing/assert" import assert
 from "../fake" import FakeStream
 from "../method" import Method
 from "../url" import Url
@@ -386,7 +386,6 @@ fn seenIn(input: str) -> String {
     local (seen, written) = serve(input)
     return seen
 }
-#endif
 
 @test fn pipelinedRequestsAreAnsweredInOrder() {
     local input = String("POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\noneGET /b HTTP/1.1\r\nHost: h\r\n\r\n")
@@ -619,7 +618,7 @@ fn seenIn(input: str) -> String {
     local upgraded = server.upgrade().unwrap()
     assert!(server.upgrade().isNone() && !server.isReusable())
     local got = String()
-    while upgraded.read(&got, 3) > 0 { }
+    while upgraded.read(&got, 3).unwrap() > 0 { }
     assert!(got.equals("FRAME+MORE"))
 }
 
@@ -636,7 +635,7 @@ fn seenIn(input: str) -> String {
         server.respond(&response, "").unwrap()
         local upgraded = server.upgrade().unwrap()
         local got = String()
-        while upgraded.read(&got, 64) > 0 { }
+        while upgraded.read(&got, 64).unwrap() > 0 { }
         assert!(got.equals("FRAME"))
     }
 }
@@ -727,3 +726,4 @@ fn seenIn(input: str) -> String {
     assert!(client.readAll(200000).unwrap().equals(&body))
     assert!(client.isReusable() && server.isReusable())
 }
+#endif

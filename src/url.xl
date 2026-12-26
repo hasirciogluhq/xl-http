@@ -122,7 +122,6 @@ export class Url {
 
 #if test
 fn parsed(text: str) -> Url { return Url.parse(text).unwrap() }
-#endif
 
 @test fn aUrlSplitsIntoItsParts() {
     local url = parsed("HTTPS://user:pw@Example.COM:8443/a/b?c=d#e")
@@ -154,3 +153,4 @@ fn parsed(text: str) -> Url { return Url.parse(text).unwrap() }
         assert!(Url.parse(*bad).isErr())
     }
 }
+#endif

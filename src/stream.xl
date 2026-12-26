@@ -9,11 +9,14 @@ define PIECE = 16384        // bytes asked from the stream at once
 
 /// What a connection reads from and writes to. Both calls block, or suspend the fiber, until they can do something.
 export interface ByteStream {
-    /// Appends at least one and at most `max` bytes to `into`: the count, 0 at the end of the stream, or a negative code.
-    fn read(self, into: *String, max: usize) -> isize
-    /// Sends bytes from the start of `data`: how many were taken, at least one, or a negative code. `data` is a view, so
-    /// that the rest of a short write needs no copy; it is where bytes cross to the system and must not be kept.
-    fn write(self, data: str) -> isize
+    /// Appends at least one and at most `max` bytes to `into` and gives their count; `Ok(0)` is the end of the stream. The
+    /// `Err` is the code of the stream below, such as that of a timeout; it comes back in `HttpError.Io`.
+    fn read(self, into: *String, max: usize) -> Result<usize, i32>
+    /// Takes bytes from the start of `data` and gives their count, which may be less than all of them: the rest is written
+    /// again. `Ok(0)` for data that is not empty means that the stream takes no more; it is not asked again and the
+    /// connection fails with `Closed`. `data` is a view, so that the rest of a short write needs no copy; it is where bytes
+    /// cross to the system and must not be kept.
+    fn write(self, data: str) -> Result<usize, i32>
 }
 
 /// The stream after a switch of protocols (101, or 2xx to CONNECT): first the bytes that were already received, then the
@@ -38,16 +41,24 @@ export class Upgraded {
 }
 
 impl ByteStream for Upgraded {
-    fn read(self, into: *String, max: usize) -> isize {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
         local left = self.ahead.length() - self.used
         if left == 0 { return self.stream.read(into, max) }
         local n = left < max ? left : max
         into.append(self.ahead.asStr()[self.used..self.used + n])
         self.used += n
-        return n as isize
+        return Result.Ok(n)
     }
 
-    fn write(self, data: str) -> isize { return self.stream.write(data) }
+    fn write(self, data: str) -> Result<usize, i32> { return self.stream.write(data) }
+}
+
+/// The failure of a stream as an error of HTTP.
+fn lift(result: Result<usize, i32>) -> Result<usize, HttpError> {
+    switch result {
+        case Result.Ok(n) { return Result.Ok(n) }
+        case Result.Err(code) { return Result.Err(HttpError.Io(code)) }
+    }
 }
 
 /// A stream with what was received and not used yet. It borrows the stream, which must outlive it.
@@ -75,9 +86,7 @@ export class Wire {
             self.ahead = self.ahead.slice(self.taken, self.buffered())
             self.taken = 0
         }
-        local got = self.stream.read(&self.ahead, PIECE)
-        if got < 0 { return Result.Err(HttpError.Io(got as i32)) }
-        return Result.Ok(got as usize)
+        return lift(self.stream.read(&self.ahead, PIECE))
     }
 
     /// The offset of the first `b` among the buffered bytes. Bytes that were searched are not searched again, so it must be
@@ -112,11 +121,7 @@ export class Wire {
 
     /// Appends at least one and at most `max` bytes to `out`, from the buffer or straight from the stream; 0 at its end.
     fn readInto(self, out: *String, max: usize) -> Result<usize, HttpError> {
-        if self.buffered() == 0 {
-            local got = self.stream.read(out, max)
-            if got < 0 { return Result.Err(HttpError.Io(got as i32)) }
-            return Result.Ok(got as usize)
-        }
+        if self.buffered() == 0 { return lift(self.stream.read(out, max)) }
         local n = self.buffered() < max ? self.buffered() : max
         out.append(self.ahead.asStr()[self.taken..self.taken + n])
         self.taken += n
@@ -128,10 +133,9 @@ export class Wire {
     fn send(self, data: str) -> Result<bool, HttpError> {
         local done: usize = 0
         while done < data.len {
-            local n = self.stream.write(data[done..data.len])
-            if n < 0 { return Result.Err(HttpError.Io(n as i32)) }
+            local n = lift(self.stream.write(data[done..data.len]))?
             if n == 0 { return Result.Err(HttpError.Closed) }
-            done += n as usize
+            done += n
         }
         return Result.Ok(true)
     }
@@ -139,7 +143,6 @@ export class Wire {
 
 #if test
 from "fake" import FakeStream
-#endif
 
 @test fn whatIsBufferedIsUsedBeforeTheStream() {
     local fake = FakeStream("hello\nworld")
@@ -169,10 +172,10 @@ from "fake" import FakeStream
     local fake = FakeStream("later")
     local upgraded = Upgraded(fake, String("first|"))
     local out = String()
-    assert!(upgraded.read(&out, 3) == 3 && upgraded.read(&out, 100) == 3)
-    assert!(upgraded.read(&out, 100) == 5 && upgraded.read(&out, 100) == 0)
+    assert!(upgraded.read(&out, 3).unwrap() == 3 && upgraded.read(&out, 100).unwrap() == 3)
+    assert!(upgraded.read(&out, 100).unwrap() == 5 && upgraded.read(&out, 100).unwrap() == 0)
     assert!(out.equals("first|later"))
-    assert!(upgraded.write("x") == 1 && fake.output.equals("x"))
+    assert!(upgraded.write("x").unwrap() == 1 && fake.output.equals("x"))
     local raw = Upgraded(fake, String("kept"))
     assert!(raw.takeBuffered().equals("kept") && raw.takeBuffered().length() == 0)
 }
@@ -183,6 +186,22 @@ from "fake" import FakeStream
     local wire = Wire(fake)
     assert!(wire.send("abcdef").isOk())
     assert!(fake.output.equals("abcdef"))
+}
+
+@test fn aStreamThatTakesNothingIsNotAskedForEver() {
+    local fake = FakeStream("")
+    fake.writeStep = 0
+    local wire = Wire(fake)
+    switch wire.send("abc") {
+        case Result.Ok(_) { assert!(false) }
+        case Result.Err(e) {
+            switch e {
+                case HttpError.Closed { assert!(fake.writes == 1) }
+                default { assert!(false) }
+            }
+        }
+    }
+    assert!(wire.send("").isOk() && fake.writes == 1)
 }
 
 @test fn aFailedWriteCarriesItsCode() {
@@ -199,3 +218,4 @@ from "fake" import FakeStream
         }
     }
 }
+#endif

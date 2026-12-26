@@ -158,7 +158,6 @@ export fn refusal<T>(result: Result<T, HttpError>) -> String {
         case Result.Err(e) { return describe(&e) }
     }
 }
-#endif
 
 @test fn aRequestLineHasThreeParts() {
     local request = parseRequestLine("PATCH /a?b=%20 HTTP/1.0").unwrap()
@@ -246,3 +245,4 @@ export fn refusal<T>(result: Result<T, HttpError>) -> String {
         assert!(parseChunkLine(*bad).isErr())
     }
 }
+#endif

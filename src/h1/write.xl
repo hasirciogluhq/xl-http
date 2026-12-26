@@ -176,7 +176,6 @@ fn requestText(request: *Request, size: BodySize) -> String {
     if written.isErr() { return refusal(written) }
     return out
 }
-#endif
 
 @test fn aRequestHeadHasItsHostFirstAndItsFraming() {
     local url = Url.parse("http://example.com:8080/a?b=c").unwrap()
@@ -263,3 +262,4 @@ fn requestText(request: *Request, size: BodySize) -> String {
         assert!(writeLastChunk(&out, &bad).isErr())
     }
 }
+#endif

@@ -4,6 +4,7 @@ from "std/str/string" import String
 from "std/collections/vec" import Vec
 from "std/collections/result" import Result
 from "std/collections/option" import Option
+from "std/testing/assert" import assert
 from "../error" import HttpError, broken, isStreamFailure
 from "../stream" import ByteStream, Wire, Upgraded
 from "../headers" import Headers
@@ -278,7 +279,6 @@ export class ClientConnection {
 }
 
 #if test
-from "std/testing/assert" import assert
 from "../fake" import FakeStream
 from "../method" import Method
 from "parse" import refusal
@@ -310,7 +310,6 @@ fn answered(input: str) -> String {
 }
 
 from "write" import appendDecimal
-#endif
 
 @test fn aResponseSplitAtAnyByteReadsTheSame() {
     local input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
@@ -511,10 +510,10 @@ from "write" import appendDecimal
     local upgraded = client.upgrade().unwrap()
     assert!(client.upgrade().isNone() && client.start(&get("/"), BodySize.Empty).isErr())
     local got = String()
-    while upgraded.read(&got, 4) > 0 { }
+    while upgraded.read(&got, 4).unwrap() > 0 { }
     assert!(got.equals("FRAME+MORE"))
     fake.sent()
-    assert!(upgraded.write("out") == 3 && fake.sent().equals("out"))
+    assert!(upgraded.write("out").unwrap() == 3 && fake.sent().equals("out"))
 }
 
 @test fn aRefusedUpgradeLeavesTheConnectionUsable() {
@@ -559,3 +558,4 @@ from "write" import appendDecimal
     assert!(client.send(&request, "").unwrap().ok())
     assert!(client.isUpgraded() && client.upgrade().unwrap().takeBuffered().equals("tunnel"))
 }
+#endif

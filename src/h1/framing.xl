@@ -143,7 +143,6 @@ fn addLines(headers: *Headers, lines: str) {
         headers.add(line.asStr()[0..at], trimOws(line.asStr()[at + 1..line.length()]))
     }
 }
-#endif
 
 @test fn aRequestBodyEndsWhereItsFieldsSay() {
     assert!(ofRequest("").equals("empty"))
@@ -209,3 +208,4 @@ fn addLines(headers: *Headers, lines: str) {
     headers.add("Connection", "close")
     assert!(!keepsAlive(Version.Http10, &headers) && !keepsAlive(Version.Http11, &headers))
 }
+#endif

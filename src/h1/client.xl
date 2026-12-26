@@ -133,8 +133,9 @@ export class ClientConnection {
     }
 
     /// Sends the head of a request with `Expect: 100-continue` and waits for the server: true when the body should be sent,
-    /// false when the final response came instead, which `readResponse` gives. An `Io` error before any byte of an answer
-    /// leaves the connection as it was, so a caller whose stream timed out may send the body anyway.
+    /// false when the final response came instead, which `readResponse` gives; the body is then given up and `write` refuses
+    /// it. An `Io` error before any byte of an answer leaves the connection as it was, so a caller whose stream timed out may
+    /// send the body anyway. After true it is not asked again.
     fn awaitContinue(self) -> Result<bool, HttpError> {
         if self.state != ClientState.Sending || !self.expects { return unwritable("no 100-continue was asked for") }
         self.broke(self.writer.flush(&self.wire))?
@@ -151,10 +152,14 @@ export class ClientConnection {
                 return Result.Err(got.unwrapErr())
             }
             local response = got.unwrap()
-            if response.status == 100 { return Result.Ok(true) }
+            if response.status == 100 {
+                self.expects = false        // a second wait would be for bytes the server does not send
+                return Result.Ok(true)
+            }
             if response.status == 101 || response.status >= 200 {
                 self.early.push(response)
                 self.last = true            // the announced body is not sent
+                self.state = ClientState.Waiting
                 return Result.Ok(false)
             }
         }
@@ -485,6 +490,25 @@ from "write" import appendDecimal
     client.start(&request, BodySize.Length(2)).unwrap()
     assert!(client.awaitContinue().isErr())
     assert!(client.write("hi").isOk() && client.finish().isOk())
+}
+
+@test fn theWaitForContinueEndsOnce() {
+    local request = get("/")
+    request.method = Method.Post
+    request.headers.add("Expect", "100-continue")
+    local refusing = FakeStream("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n")
+    local first = ClientConnection(refusing)
+    first.start(&request, BodySize.Length(3)).unwrap()
+    assert!(!first.awaitContinue().unwrap())
+    refusing.sent()
+    assert!(first.write("abc").isErr() && refusing.sent().length() == 0)
+    assert!(first.readResponse().unwrap().status == 417 && !first.isReusable())
+
+    local granting = FakeStream("HTTP/1.1 100 Continue\r\n\r\n")
+    local second = ClientConnection(granting)
+    second.start(&request, BodySize.Length(3)).unwrap()
+    assert!(second.awaitContinue().unwrap())
+    assert!(refusal(second.awaitContinue()).equals("cannot send: no 100-continue was asked for"))
 }
 
 @test fn anAnswerThatCameBeforeTheWriteFailedIsRead() {

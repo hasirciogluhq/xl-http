@@ -13,6 +13,7 @@ from "framing" import Framing
 define PIECE = 16384            // bytes of a body asked for at once
 define EMPTY_LINES = 4          // skipped before a request line (RFC 9112 section 2.2)
 define FIELD_ROOM = 16          // fields reserved at once
+define RESERVE = 65536          // the most room made for an announced body before its bytes came
 
 /// What a peer may send. The connections have them as `limits`.
 export struct Limits {
@@ -175,6 +176,9 @@ export class BodyReader {
         }
     }
 
+    /// Gives up a body that may never be sent: it cannot be read any more.
+    fn abandon(self) { self.state = Reading.Failed }
+
     /// The bytes left when the framing gives their number.
     fn remaining(self) -> Option<u64> {
         switch self.state {
@@ -273,7 +277,8 @@ export class BodyReader {
                     self.state = Reading.Failed
                     return Result.Err(HttpError.BodyTooLarge)
                 }
-                out.reserve(start + n as usize)
+                // The announced length is only the peer's word: more room comes with the bytes that arrive.
+                out.reserve(start + (n < RESERVE ? n as usize : RESERVE))
             }
             case Option.None { }
         }
@@ -427,6 +432,17 @@ fn chunked(input: str) -> String { return bodyOf(input, Framing.Chunked, 1048576
     local bounds = limits(0)
     assert!(refusal(readRequestHead(&wire, &bounds)).equals("the request line is too long"))
     assert!(wire.buffered() < 10000)
+}
+
+@test fn anAnnouncedLengthDoesNotReserveItsSize() {
+    local fake = FakeStream("abc")
+    local wire = Wire(fake)
+    local bounds = limits(18446744073709551615)
+    local reader = BodyReader()
+    reader.start(Framing.Length(1073741824), &bounds).unwrap()
+    local out = String()
+    assert!(reader.readAll(&wire, &bounds, &out, 2147483648).isErr())
+    assert!(out.equals("abc") && out.cap <= 4 * RESERVE)
 }
 
 @test fn emptyLinesBeforeARequestAreFew() {

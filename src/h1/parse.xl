@@ -6,7 +6,7 @@ from "std/collections/option" import Option
 from "std/collections/result" import Result
 from "std/testing/assert" import assert
 from "../error" import HttpError, describe, broken
-from "../text" import isToken, isFieldText, isTarget, trimOws
+from "../text" import isToken, isFieldText, isTarget, trimOws, parseAuthority
 from "../method" import Method, methodText
 from "../headers" import Headers
 from "../url" import Url
@@ -51,29 +51,20 @@ export fn parseRequestLine(line: str) -> Result<Request, HttpError> {
     return Result.Ok(request)
 }
 
-/// True for the value of a `Host` field: a name or address and an optional port, with no user info, path or list.
-export fn isAuthority(text: str) -> bool {
-    if text.len == 0 { return false }
-    for b in text {
-        local plain = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9'
-        if plain { continue }
-        switch b {
-            case b'-', b'.', b'_', b'~', b'%', b'!', b'$', b'&', b'\'', b'(', b')', b'*', b'+', b';', b'=', b':', b'[', b']' { }
-            default { return false }
-        }
-    }
-    return true
-}
+/// True for the value of a `Host` field: a host and an optional port, with no user info, path or list.
+export fn isAuthority(text: str) -> bool { return parseAuthority(text).isSome() }
 
-fn isAuthorityWithPort(text: str) -> bool {
-    if !isAuthority(text) { return false }
-    local colon = text.len
-    while colon > 0 && text[colon - 1] >= b'0' && text[colon - 1] <= b'9' { colon-- }
-    return colon > 1 && colon < text.len && text[colon - 1] == b':'
+/// True for the target of `CONNECT`: a host and a port from 1 on.
+export fn isAuthorityWithPort(text: str) -> bool {
+    local got = parseAuthority(text)
+    if got.isNone() { return false }
+    local authority = got.unwrap()
+    return authority.port.unwrapOr(0) > 0
 }
 
 /// The rules of `Host` (RFC 9112 section 3.2): one in HTTP/1.1, never two, and the authority of an absolute target replaces
-/// it. Fills `request.authority`.
+/// it. An empty value is refused: it stands for a target without an authority, and an `http` URI must have a host (RFC 9110
+/// section 4.2.1). Fills `request.authority`.
 export fn checkHost(request: *Request) -> Result<bool, HttpError> {
     local count = request.headers.count("Host")
     if count > 1 { return malformed<bool>("more than one Host") }

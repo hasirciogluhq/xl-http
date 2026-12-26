@@ -6,7 +6,7 @@ from "std/collections/result" import Result
 from "std/net/addr" import parseIp
 from "std/testing/assert" import assert
 from "error" import HttpError
-from "text" import parseDecimal
+from "text" import parseAuthority
 
 /// The scheme, the host (in lower case, an IPv6 address without its brackets), the port and the request target (path and query,
 /// starting with `/`). User info and the fragment are dropped.
@@ -82,32 +82,19 @@ export class Url {
         for i in at..end {
             if text[i] == b'@' { at = i + 1 }
         }
-        local colon = at
-        if at < end && text[at] == b'[' {
-            while colon < end && text[colon] != b']' { colon++ }
-            if colon == end { return Result.Err(HttpError.Url) }
-            switch parseIp(&all.slice(at + 1, colon - at - 1)) {
-                case Option.Some(ip) {
-                    if !ip.v6 || ip.zone != 0 { return Result.Err(HttpError.Url) }
-                    url.host = ip.toString()
-                }
-                case Option.None { return Result.Err(HttpError.Url) }
-            }
-            colon++
-            if colon < end && text[colon] != b':' { return Result.Err(HttpError.Url) }
+        local parsed = parseAuthority(text[at..end])
+        if parsed.isNone() { return Result.Err(HttpError.Url) }
+        local authority = parsed.unwrap()
+        local begin = at + authority.hostStart
+        local length = authority.hostEnd - authority.hostStart
+        if authority.ipv6 {
+            url.host = parseIp(&all.slice(begin, length)).unwrap().toString()     // the one spelling of the address
         } else {
-            while colon < end && text[colon] != b':' { colon++ }
-            if colon == at { return Result.Err(HttpError.Url) }
-            for i in at..colon {
-                local b = text[i]
-                if b <= 32 || b >= 127 || b == b'[' || b == b']' || b == b'\\' { return Result.Err(HttpError.Url) }
-            }
-            url.host = lower.slice(at, colon - at)
+            url.host = lower.slice(begin, length)
         }
-        if colon + 1 < end {                      // "host:" means the usual port (section 3.2.3)
-            local port = parseDecimal(text[colon + 1..end]).unwrapOr(0)
-            if port == 0 || port > 65535 { return Result.Err(HttpError.Url) }
-            url.port = port as u16
+        if authority.port.isSome() {              // "host:" means the usual port (section 3.2.3)
+            url.port = authority.port.unwrap()
+            if url.port == 0 { return Result.Err(HttpError.Url) }
         }
         local stop = end
         while stop < text.len && text[stop] != b'#' {

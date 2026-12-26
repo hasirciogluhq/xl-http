@@ -22,6 +22,9 @@ writes a timeout and return it as `Err`.
 | Response splitting by CR, LF or NUL in a written value | yes | the writers check every method, target, name, value and reason | `aRequestThatWouldInjectIsRefused`, `aResponseThatWouldSplitIsRefused` (h1/write) |
 | A trailer that changes framing or routing | yes | such fields are not written; received trailers are kept apart from the head | `aTrailerCannotChangeTheMessage` (h1/write), `trailersAreKeptApart` (h1/read) |
 | Missing, repeated or ambiguous `Host` | yes | 400 | `oneHostAndOnlyOne`, `aHostThatCouldMeanTwoThingsIsRefused` (h1/parse) |
+| A `Host` or `CONNECT` target that two readers split differently | yes | one parser: name, IPv4 or bracketed IPv6, port up to 65535; an empty `Host` is refused | `anAuthorityHasOneReading` (text) |
+| "100 Continue" written into a response under way | yes | none is sent once a final response started; the body is given up | `noContinueAfterTheFinalResponseStarted` (h1/server), `theWaitForContinueEndsOnce` (h1/client) |
+| A huge allocation from an announced `Content-Length` | yes | `readAll` makes room for 64 KiB at first and grows with the bytes | `anAnnouncedLengthDoesNotReserveItsSize` (h1/read) |
 | Unread body read as the next message | yes | drained up to `maxDrain`, else the connection closes | `anUnreadBodyIsDrainedOrTheConnectionCloses` (h1/server) |
 | Tunnel bytes read as a request after a refused CONNECT | yes | the connection closes | `bytesSentAheadOfARefusedTunnelAreNoRequest` (h1/server) |
 | Bytes nobody asked for, read as the next response | yes | the connection is not used again | `bytesThatNoRequestAskedForEndTheConnection` (h1/client) |

@@ -3,6 +3,7 @@ from "std/str/string" import String
 from "std/str/compare" import equalIgnoreCase
 from "std/collections/option" import Option
 from "std/collections/vec" import Vec
+from "std/net/addr" import parseIp
 from "std/testing/assert" import assert
 
 // The bytes of a `token` as two bit sets, for 0..63 and 64..127: a lookup without a table or a loop.
@@ -126,6 +127,80 @@ export fn listMembers(list: str, most: usize) -> Vec<String> {
     assert!(listMembers("a,b,c", 2).length() == 2)
     assert!(listMembers("", 2).length() == 0)
     assert!(listMembers("\"open", 2).length() == 1 && listMembers("\"a\\", 2).length() == 1)
+}
+
+/// Where the parts of an authority are (RFC 3986 section 3.2, without user info).
+export struct Authority {
+    hostStart: usize            // behind the bracket of an IPv6 address
+    hostEnd: usize
+    ipv6: bool
+    port: Option<u16>           // None when there is none, or only the colon
+}
+
+fn isHexDigit(b: u8) -> bool { return b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F' }
+
+/// A `reg-name`, which covers IPv4 addresses: not empty, and no comma, which would read as a list.
+fn isRegName(text: str) -> bool {
+    local i: usize = 0
+    while i < text.len {
+        local b = text[i]
+        if b == b'%' {
+            if i + 2 >= text.len || !isHexDigit(text[i + 1]) || !isHexDigit(text[i + 2]) { return false }
+            i += 3
+            continue
+        }
+        local plain = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9'
+        if !plain {
+            switch b {
+                case b'-', b'.', b'_', b'~', b'!', b'$', b'&', b'\'', b'(', b')', b'*', b'+', b';', b'=' { }
+                default { return false }
+            }
+        }
+        i++
+    }
+    return text.len > 0
+}
+
+/// The one reading of `host [ ":" port ]` for `Host`, `CONNECT` and URLs: the host is a name, an IPv4 address or an IPv6
+/// address in brackets, and the port is digits up to 65535. None for anything else.
+export fn parseAuthority(text: str) -> Option<Authority> {
+    local out = Authority { hostStart: 0, hostEnd: 0, ipv6: false, port: Option.None }
+    local colon: usize = 0
+    if text.len > 0 && text[0] == b'[' {
+        while colon < text.len && text[colon] != b']' { colon++ }
+        if colon == text.len { return Option.None }
+        switch parseIp(&String(text[1..colon])) {
+            case Option.Some(ip) { if !ip.v6 || ip.zone != 0 { return Option.None } }
+            case Option.None { return Option.None }
+        }
+        out.hostStart = 1
+        out.hostEnd = colon
+        out.ipv6 = true
+        colon++
+        if colon < text.len && text[colon] != b':' { return Option.None }
+    } else {
+        while colon < text.len && text[colon] != b':' { colon++ }
+        if !isRegName(text[0..colon]) { return Option.None }
+        out.hostEnd = colon
+    }
+    if colon + 1 < text.len {
+        local port = parseDecimal(text[colon + 1..text.len])
+        if port.isNone() || port.unwrapOr(0) > 65535 { return Option.None }
+        out.port = Option.Some(port.unwrap() as u16)
+    }
+    return Option.Some(out)
+}
+
+@test fn anAuthorityHasOneReading() {
+    for good in ["a", "a.example:80", "a:", "10.0.0.1:65535", "[::1]", "[::1]:8", "a%2eb", "a:0"] {
+        assert!(parseAuthority(*good).isSome())
+    }
+    for bad in ["", ":80", "good.example:80:81", "][", "a]", "[a]", "[1.2.3.4]", "[::1]x", "[::1", "a:65536", "a:8x", "a:-1",
+        "a b", "a,b", "u@a", "a/", "a%2", "a%zz", "a:99999999999999999999"] {
+        assert!(parseAuthority(*bad).isNone())
+    }
+    local ipv6 = parseAuthority("[::1]:8").unwrap()
+    assert!(ipv6.ipv6 && ipv6.hostStart == 1 && ipv6.hostEnd == 4 && ipv6.port.unwrapOr(0) == 8)
 }
 
 /// A run of ASCII digits as a number. None for an empty text, any other byte, or a number over `u64`.

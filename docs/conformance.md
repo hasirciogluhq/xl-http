@@ -8,7 +8,7 @@ Status of each part: done, partial or not done. Tests are in `src`, named with t
 | --- | --- | --- |
 | 2 message format, empty lines before a request | done | `emptyLinesBeforeARequestAreFew` (h1/read) |
 | 3 request line and the four target forms | done | `aRequestLineHasThreeParts`, `theOtherTargetFormsNameAnAuthority` (h1/parse) |
-| 3.2 `Host` | done | `oneHostAndOnlyOne` (h1/parse) |
+| 3.2 `Host` | done; an empty value is refused, as an `http` URI must have a host; an IP literal other than IPv6 is refused | `oneHostAndOnlyOne` (h1/parse), `anAuthorityHasOneReading` (text) |
 | 4 status line | done | `aStatusLineNeedsThreeDigits` (h1/parse) |
 | 5 field syntax, obs-fold | done, obs-fold is always refused | `aFieldNameTouchesItsColon` (h1/parse) |
 | 6 message body length | done | `aRequestBodyEndsWhereItsFieldsSay`, `aResponseBodyDependsOnTheRequestAndTheStatus` (h1/framing) |

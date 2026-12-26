@@ -10,7 +10,7 @@ from "../method" import Method, methodText
 from "../headers" import Headers
 from "../message" import Request, Response, Version, BodySize
 from "../status" import reasonPhrase
-from "parse" import isAuthority
+from "parse" import isAuthority, isAuthorityWithPort
 
 export fn unwritable(why: str) -> Result<bool, HttpError> { return Result.Err(refused(why)) }
 
@@ -89,6 +89,7 @@ export fn writeRequestHead(out: *String, request: *Request, size: BodySize) -> R
     local method = methodText(&request.method)
     if !isToken(method) { return unwritable("invalid method") }
     if !isTarget(request.target.asStr()) { return unwritable("invalid request target") }
+    if method == "CONNECT" && !isAuthorityWithPort(request.target.asStr()) { return unwritable("CONNECT needs host:port") }
     local old = request.version == Version.Http10
     local unknown = false
     switch size {

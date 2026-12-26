@@ -1,0 +1,16 @@
+# Changelog
+
+## 0.1.0 (2026-12-26)
+
+
+### Features
+
+* add HPACK with the shared integer and Huffman coding ([7511315](https://github.com/hasirciogluhq/xl-http/commit/751131542c6890abd48fc8ba050b6aed21e0d71a))
+* add HTTP types and HTTP/1.1 client and server connections ([04282b0](https://github.com/hasirciogluhq/xl-http/commit/04282b04f1a62c25b2490ee7ac75fd6e185feb7e))
+* add range, conditional, negotiation and cache-control helpers ([39ac79d](https://github.com/hasirciogluhq/xl-http/commit/39ac79de5bbcdaf1c9b734588cd12cdb1cb51b4b))
+
+
+### Bug Fixes
+
+* build as a dependency and return Result from stream read and write ([3a5a7b7](https://github.com/hasirciogluhq/xl-http/commit/3a5a7b71de5ac33c721946641cc85ae894fd95cc))
+* no 100 Continue inside a response, strict Host parsing, bounded readAll reserve ([740fc0c](https://github.com/hasirciogluhq/xl-http/commit/740fc0c6311ac80019abc8c799c1864137a0e201))

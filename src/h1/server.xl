@@ -46,6 +46,7 @@ export class ServerConnection {
     switching: bool         // the response under way ends the use as HTTP
     date: String            // of the second `dateAt`
     dateAt: i64
+    fixedDate: *String      // the caller's `Date` value, or nil to read the clock
 
     /// A connection over `stream`, which it borrows: the stream must outlive it. A request body may have 1 MiB unless
     /// `limits.maxBody` says otherwise.
@@ -65,7 +66,13 @@ export class ServerConnection {
         self.switching = false
         self.date = String()
         self.dateAt = -1
+        self.fixedDate = nil
     }
+
+    /// While `date` is not nil, its text is the `Date` value of the responses and no clock is read. The connection borrows the
+    /// string: the caller keeps it alive as long as the connection and keeps it current, as with `httpDate`. A response with
+    /// its own `Date`, and `sendDate` false, still count; an empty string writes no field. nil goes back to the clock.
+    fn useDate(self, date: *String) { self.fixedDate = date }
 
     /// The next request, its body still to be read with `read` or `readAll`. None when no request will come: the peer ended
     /// the stream between two messages, or the connection is not kept. After an error `refuse` answers it.
@@ -247,7 +254,9 @@ export class ServerConnection {
             }
         }
         local date = ""
-        if self.sendDate && status >= 200 && !response.headers.has("Date") { date = self.now() }
+        if self.sendDate && status >= 200 && !response.headers.has("Date") {
+            date = self.fixedDate != nil ? self.fixedDate.asStr() : self.now()
+        }
 
         self.writer.pending.clear()
         local head = writeResponseHead(&self.writer.pending, response, announce, connection, date)
@@ -589,6 +598,42 @@ fn seenIn(input: str) -> String {
     assert!(server.write("x").isErr())
     server.finish().unwrap()
     assert!(fake.sent().equals("HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n"))
+}
+
+@test fn theCallersDateReplacesTheClock() {
+    local requests = String()
+    for i in 0..4 { requests.append("GET / HTTP/1.1\r\nHost: h\r\n\r\n") }
+    local fake = FakeStream(requests.asStr())
+    local server = ServerConnection(fake)
+    local date = String("first")
+    server.useDate(&date)
+    server.readRequest().unwrap()
+    server.respond(&Response(200), "").unwrap()
+    date.clear()
+    date.append("second")
+    server.readRequest().unwrap()
+    server.respond(&Response(200), "").unwrap()
+    local own = Response(200)
+    own.headers.add("Date", "mine")
+    server.readRequest().unwrap()
+    server.respond(&own, "").unwrap()
+    local expected = String()
+    for value in ["first", "second", "mine"] {
+        expected.append("HTTP/1.1 200 OK\r\nDate: ")
+        expected.append(*value)
+        expected.append("\r\nContent-Length: 0\r\n\r\n")
+    }
+    assert!(fake.sent().equals(&expected))
+    assert!(server.dateAt == -1)                    // the clock was never read
+    server.readRequest().unwrap()
+    for bad in ["a\r\nX: y", "a\n", "a\r", "a\0"] {
+        date.clear()
+        date.append(*bad)
+        assert!(server.respond(&Response(200), "").isErr())
+    }
+    server.useDate(nil)
+    server.respond(&Response(200), "").unwrap()
+    assert!(server.dateAt >= 0 && fake.output.find(" GMT\r\n") > 0 && fake.output.find("X: y") < 0)
 }
 
 @test fn aResponseCarriesADateOnce() {

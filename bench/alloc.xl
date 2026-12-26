@@ -1,0 +1,68 @@
+// The allocations of the server path for one small keep-alive GET, counted by an allocator put in front of the heap. The
+// first request is left out, as it makes what the connection keeps. Nothing here passes or fails.
+//   xl run -O2 bench/alloc.xl
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/io" import println
+from "std/mem/mem" import Allocator, Heap, currentAllocator
+from "../src/message" import Response
+from "../src/stream" import ByteStream
+from "../src/h1/server" import ServerConnection
+
+define REQUEST = "GET /items/42 HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: bench\r\nAccept: */*\r\n\r\n"
+define ROUNDS = 1000
+
+global allocations: u64
+global heap: Heap
+
+class Counting { }
+
+impl Allocator for Counting {
+    fn alloc(self, size: usize, align: usize) -> *void {
+        allocations++
+        local below: Allocator = heap
+        return below.alloc(size, align)
+    }
+
+    fn free(self, p: *void) {
+        local below: Allocator = heap
+        below.free(p)
+    }
+}
+
+global counting: Counting
+
+/// Gives the request once per read and drops what is written.
+class Loop { }
+
+impl ByteStream for Loop {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        into.append(REQUEST)
+        return Result.Ok(REQUEST.len)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> { return Result.Ok(data.len) }
+}
+
+@entry fn main() -> i32 {
+    currentAllocator = counting
+    local stream = Loop()
+    local server = ServerConnection(stream)
+    local response = Response(200)          // the caller's, made once: only the connection's work is counted
+    response.headers.add("Content-Type", "text/plain")
+    local reading: u64 = 0
+    local answering: u64 = 0
+    for i in 0..=ROUNDS {
+        local before = allocations
+        local got = server.readRequest()
+        if got.isErr() || got.unwrap().isNone() { return 1 }
+        local between = allocations
+        if server.respond(&response, "hello").isErr() { return 1 }
+        if i > 0 {
+            reading += between - before
+            answering += allocations - between
+        }
+    }
+    println("allocations of {} requests: {} reading, {} answering", ROUNDS as u64, reading, answering)
+    return 0
+}

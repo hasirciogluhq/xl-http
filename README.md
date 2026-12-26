@@ -50,6 +50,10 @@ while server.isReusable() {
 For a body in pieces: `read`, then `start(&response, size)`, `write`, `finish`. When a request cannot be read, `refuse`
 sends the status that fits the error.
 
+A response gets a `Date` field unless it has one or `sendDate` is false; the clock is read for it. A server that keeps the
+time itself gives its own string, which it keeps current: `server.useDate(&date)`, with `date = httpDate(seconds)`.
+HTTP/2 and HTTP/3 connections write no `Date`.
+
 ## Upgrade
 
 A server grants an upgrade by answering 101 with an `Upgrade` field; any other answer refuses and the connection goes on.
@@ -223,7 +227,8 @@ Import from the package root only; `src/index.xl` is the facade.
 ## Development
 
 `test/run.sh` runs the tests at `-O0`, `-O2` and `-O3`, builds a program that depends on the package and builds the
-examples. `xl run -O3 bench/h1.xl` measures the hot paths.
+examples. `xl run -O3 bench/h1.xl` measures the hot paths and `xl run -O2 bench/alloc.xl` counts the allocations of a
+request.
 
 ## License
 

@@ -134,12 +134,21 @@ export fn writeResponseHead(out: *String, response: *Response, size: BodySize, c
     local status = response.status
     if status < 100 || status > 999 { return unwritable("invalid status") }
     if !isFieldText(response.reason.asStr()) { return unwritable("control byte in the reason phrase") }
-    out.append("HTTP/1.1 ")
-    appendDecimal(out, status as u64)
-    out.push(b' ')
-    out.append(response.reason.length() > 0 ? response.reason.asStr() : reasonPhrase(status))
-    out.append("\r\n")
-    if date.len > 0 { line(out, "Date", date) }
+    if !isFieldText(date) { return unwritable("control byte in the Date value") }
+    if status == 200 && response.reason.length() == 0 {
+        out.append("HTTP/1.1 200 OK\r\n")           // the common line in one piece
+    } else {
+        out.append("HTTP/1.1 ")
+        appendDecimal(out, status as u64)
+        out.push(b' ')
+        out.append(response.reason.length() > 0 ? response.reason.asStr() : reasonPhrase(status))
+        out.append("\r\n")
+    }
+    if date.len > 0 {
+        out.append("Date: ")
+        out.append(date)
+        out.append("\r\n")
+    }
     writeFields(out, &response.headers)?
     if connection.len > 0 { line(out, "Connection", connection) }
     writeFraming(out, size)

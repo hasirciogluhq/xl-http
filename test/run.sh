@@ -45,6 +45,7 @@ consumer() {
 part consumer consumer
 for src in examples/*.xl; do
   [ -e "$src" ] || continue
+  grep -q '^@entry' "$src" || continue          # a module that other examples share
   name=$(basename "$src" .xl)
   part "example-$name" xl build "$src" -o "$work/$name.exe"
 done

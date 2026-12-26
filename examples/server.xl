@@ -1,0 +1,50 @@
+// Answers requests on 127.0.0.1:8080, one connection at a time: the body of a request comes back as the answer.
+//   xl run examples/server.xl
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/result" import Result
+from "std/io" import println
+from "std/sys" import sysTcpSocket, sysTcpListen, sysTcpAccept, sysClose
+from "../src/index" import HttpError, describe, Response, ServerConnection
+from "socket" import Socket
+
+define LOOPBACK = 0x7F000001
+define PORT = 8080
+
+/// Serves the requests of one connection until it ends.
+fn serve(stream: Socket) -> Result<bool, HttpError> {
+    local server = ServerConnection(stream)
+    while server.isReusable() {
+        local next = server.readRequest()?
+        if next.isNone() { break }
+        local request = next.unwrap()
+        local body = server.readAll(65536)?
+        local response = Response(200)
+        response.headers.add("Content-Type", "text/plain")
+        if body.length() == 0 { body = format("{} {}\n", &request.method.name(), &request.target) }
+        server.respond(&response, &body)?
+    }
+    return Result.Ok(true)
+}
+
+@entry fn main() -> i32 {
+    local listener = sysTcpSocket()
+    if listener < 0 || sysTcpListen(listener, LOOPBACK, PORT) < 0 {
+        println("cannot listen on port {}", PORT)
+        return 1
+    }
+    defer sysClose(listener)
+    println("listening on http://127.0.0.1:{}", PORT)
+    while true {
+        local fd = sysTcpAccept(listener)
+        if fd < 0 { continue }
+        local served = serve(Socket(fd))
+        if served.isErr() {
+            local e = served.unwrapErr()
+            local text = describe(&e)
+            println("{}", &text)
+        }
+        sysClose(fd)
+    }
+    return 0
+}

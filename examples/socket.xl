@@ -1,0 +1,29 @@
+// A `ByteStream` over a blocking TCP socket of std, shared by the examples. xl-http itself opens no socket.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/sys" import sysRead, sysWrite
+from "../src/index" import ByteStream
+
+define BLOCK = 16384
+
+export class Socket {
+    fd: i32
+
+    fn init(self, fd: i32) { self.fd = fd }
+}
+
+impl ByteStream for Socket {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local block = String(max < BLOCK ? max : BLOCK, b'\0')
+        local got = sysRead(self.fd, block.ptr, block.length())
+        if got < 0 { return Result.Err(-1) }
+        into.append(block.asStr()[0..got as usize])
+        return Result.Ok(got as usize)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        local sent = sysWrite(self.fd, data.ptr, data.len)
+        if sent < 0 { return Result.Err(-1) }
+        return Result.Ok(sent as usize)
+    }
+}

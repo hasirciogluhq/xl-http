@@ -1,0 +1,270 @@
+// Applies `Content-Encoding` to a body that is sent: the choice by `Accept-Encoding`, the fields that change with it and a
+// streaming encoder. Which media types are worth it is for the caller.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-compress" import Deflater, deflateSettings, Format, Flush, Status
+from "../error" import HttpError, refused
+from "../headers" import Headers
+from "../method" import Method, methodText
+from "../message" import Request, Response
+from "../semantics/negotiation" import preferredToken
+from "coding" import ContentCoding, codingName
+
+/// Bodies known to be shorter are not worth coding.
+export const DEFAULT_SMALLEST_CODED: u64 = 1024
+
+const ROOM: usize = 16384       // coded bytes asked from the deflater at once
+
+/// The `Accept-Encoding` value of a client that decodes with this package.
+export const ACCEPT_ENCODING: str = "gzip, deflate"
+
+/// The fields of one name as one list, with the old name `x-gzip` written as `gzip`.
+fn joined(headers: *Headers, name: str) -> String {
+    local all = String()
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase(name) { continue }
+        local members = field.value.split(",")
+        for member in members {
+            local parts = member.split(";")
+            if parts.get(0).trim().equalsIgnoreCase("x-gzip") {
+                parts.set(0, String("gzip"))
+            }
+            if all.length() > 0 { all.push(b',') }
+            for part, i in parts {
+                if i > 0 { all.push(b';') }
+                all.append(part)
+            }
+        }
+    }
+    return all
+}
+
+/// The place of the preferred offer in "gzip deflate identity"; None when the request accepts none of them.
+fn preferred(headers: *Headers) -> Option<usize> {
+    local offers = Vec<String>()
+    offers.push(String("gzip"))
+    offers.push(String("deflate"))
+    offers.push(String("identity"))
+    local accept = joined(headers, "accept-encoding")
+    return preferredToken(&accept, &offers)
+}
+
+/// The coding the `Accept-Encoding` of a request prefers, by q-values with `*` and `identity`; None to send the body as it
+/// is. A request without the field gets it as it is.
+export fn chooseCoding(headers: *Headers) -> Option<ContentCoding> {
+    if !headers.has("accept-encoding") { return Option.None }
+    local best = preferred(headers)
+    if best.isNone() { return Option.None }
+    local at = best.unwrap()
+    if at == 2 { return Option.None }
+    return Option.Some(at == 0 ? ContentCoding.Gzip : ContentCoding.Deflate)
+}
+
+/// False when the request refuses a body without a coding (`identity;q=0` or `*;q=0`): with no coding chosen either, a
+/// server may answer 406.
+export fn acceptsIdentity(headers: *Headers) -> bool {
+    if !headers.has("accept-encoding") { return true }
+    local offers = Vec<String>()
+    offers.push(String("identity"))
+    local accept = joined(headers, "accept-encoding")
+    return preferredToken(&accept, &offers).isSome()
+}
+
+/// Decides whether the body of `response` to `request` is sent coded, and changes its fields to match: `Content-Encoding`,
+/// no `Content-Length`, a weak `ETag`, and `Vary: Accept-Encoding` whenever the choice depends on the request. None to send
+/// it as it is: HEAD, 1xx, 204, 206, 304, a body that is coded already, `Cache-Control: no-transform`, or a `length` under
+/// `smallest`. Nothing is allocated for coding; make or `reset` a `ContentEncoder` for the coding this gives.
+export fn encodingFor(request: *Request, response: *Response, length: Option<u64>, smallest: u64) -> Option<ContentCoding> {
+    local status = response.status
+    if status < 200 || status == 204 || status == 206 || status == 304 { return Option.None }
+    local coded = response.headers.get("content-encoding")
+    if coded.isSome() {
+        local name = coded.unwrap()
+        if !name.equalsIgnoreCase("identity") { return Option.None }
+    }
+    if response.headers.hasToken("cache-control", "no-transform") { return Option.None }
+    if length.isSome() && length.unwrapOr(0) < smallest { return Option.None }
+    if !response.headers.hasToken("vary", "accept-encoding") && !response.headers.hasToken("vary", "*") {
+        response.headers.add("Vary", "Accept-Encoding")
+    }
+    if methodText(&request.method) == "HEAD" { return Option.None }
+    local chosen = chooseCoding(&request.headers)
+    if chosen.isNone() { return Option.None }
+    local coding = chosen.unwrap()
+    response.headers.set("Content-Encoding", codingName(coding))
+    response.headers.remove("content-length")
+    local tag = response.headers.get("etag")
+    if tag.isSome() {
+        local value = tag.unwrap()
+        if value.startsWith("\"") {
+            local weak = String("W/")
+            weak.append(&value)
+            response.headers.set("ETag", &weak)
+        }
+    }
+    return Option.Some(coding)
+}
+
+/// The same with `DEFAULT_SMALLEST_CODED`.
+export fn encodingFor(request: *Request, response: *Response, length: Option<u64>) -> Option<ContentCoding> {
+    return encodingFor(request, response, length, DEFAULT_SMALLEST_CODED)
+}
+
+/// Codes one body in pieces. It takes about 400 KiB: keep one for each coding and `reset` it for the next body.
+export class ContentEncoder {
+    coding: ContentCoding
+    deflater: Deflater
+    ended: bool
+
+    fn init(self, coding: ContentCoding) {
+        self.coding = coding
+        self.deflater = Deflater(deflateSettings(coding == ContentCoding.Gzip ? Format.Gzip : Format.Zlib, 6))
+        self.ended = false
+    }
+
+    /// The same with a level from 0, fastest, to 9, smallest.
+    fn init(self, coding: ContentCoding, level: i32) {
+        self.coding = coding
+        self.deflater = Deflater(deflateSettings(coding == ContentCoding.Gzip ? Format.Gzip : Format.Zlib, level))
+        self.ended = false
+    }
+
+    fn run(self, data: str, out: *String, flush: Flush) -> Result<bool, HttpError> {
+        if self.ended { return Result.Err(refused("the coded body has ended")) }
+        local used: usize = 0
+        while true {
+            local step = self.deflater.write(data[used..data.len], out, ROOM, flush)
+            used += step.used
+            if step.status != Status.NeedOutput { break }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Takes more of the body and appends to `out` what is ready, which may be nothing yet.
+    fn write(self, data: str, out: *String) -> Result<bool, HttpError> { return self.run(data, out, Flush.None) }
+
+    fn write(self, data: *String, out: *String) -> Result<bool, HttpError> { return self.run(data.asStr(), out, Flush.None) }
+
+    /// Appends everything taken so far, so that the peer can decode it now: for server-sent events and the like.
+    fn flush(self, out: *String) -> Result<bool, HttpError> { return self.run("", out, Flush.Sync) }
+
+    /// Ends the body and appends what is left of it.
+    fn finish(self, out: *String) -> Result<bool, HttpError> {
+        self.run("", out, Flush.Finish)?
+        self.ended = true
+        return Result.Ok(true)
+    }
+
+    /// Ready for another body of the same coding.
+    fn reset(self) {
+        self.deflater.reset()
+        self.ended = false
+    }
+}
+
+#if test
+from "std/str/fmtspec" import format
+from "decode" import decodeResponse
+
+fn accepting(value: str) -> Request {
+    local request = Request(Method.Get, "/")
+    request.headers.add("Accept-Encoding", value)
+    return request
+}
+
+fn chosen(value: str) -> str {
+    local request = accepting(value)
+    local coding = chooseCoding(&request.headers)
+    if coding.isNone() { return "none" }
+    return codingName(coding.unwrap())
+}
+
+@test fn theRequestChoosesTheCoding() {
+    assert!(chosen("gzip, deflate, br") == "gzip" && chosen("deflate, gzip;q=0.5") == "deflate")
+    assert!(chosen("x-gzip") == "gzip" && chosen("*") == "gzip" && chosen("gzip;q=0, *") == "deflate")
+    assert!(chosen("br") == "none" && chosen("") == "none" && chosen("identity, gzip;q=0.5") == "none")
+    assert!(chooseCoding(&Headers()).isNone())
+    for refusing in ["identity;q=0", "*;q=0"] {
+        local request = accepting(*refusing)
+        assert!(!acceptsIdentity(&request.headers))
+    }
+    local request = accepting("gzip")
+    assert!(acceptsIdentity(&request.headers) && chosen("identity;q=0, gzip") == "gzip")
+}
+
+@test fn theFieldsFollowTheChoice() {
+    local request = accepting("gzip")
+    local response = Response(200)
+    response.headers.add("ETag", "\"v1\"")
+    response.headers.add("Content-Length", "5000")
+    assert!(encodingFor(&request, &response, Option.Some(5000)).unwrap() == ContentCoding.Gzip)
+    assert!(response.headers.get("content-encoding").unwrap().equals("gzip"))
+    assert!(response.headers.get("etag").unwrap().equals("W/\"v1\""))
+    assert!(response.headers.get("vary").unwrap().equals("Accept-Encoding") && !response.headers.has("content-length"))
+}
+
+@test fn whatMustNotBeCodedIsLeftAlone() {
+    local request = accepting("gzip")
+    for status in [204, 206, 304] {
+        local response = Response(*status as u16)
+        assert!(encodingFor(&request, &response, Option.None).isNone() && response.headers.length() == 0)
+    }
+    local coded = Response(200)
+    coded.headers.add("Content-Encoding", "br")
+    local fixed = Response(200)
+    fixed.headers.add("Cache-Control", "public, no-transform")
+    local small = Response(200)
+    assert!(encodingFor(&request, &coded, Option.None).isNone() && encodingFor(&request, &fixed, Option.None).isNone())
+    assert!(encodingFor(&request, &small, Option.Some(100)).isNone() && small.headers.length() == 0)
+    local head = Request(Method.Head, "/")
+    head.headers.add("Accept-Encoding", "gzip")
+    local response = Response(200)
+    assert!(encodingFor(&head, &response, Option.None).isNone() && !response.headers.has("content-encoding"))
+    // the answer depends on the request even when this one gets no coding
+    local other = accepting("br")
+    local plain = Response(200)
+    assert!(encodingFor(&other, &plain, Option.None).isNone() && plain.headers.has("vary"))
+}
+
+/// Decodes what an encoder made and appends it to `out`.
+fn undo(decoder: *String, coding: ContentCoding, out: *String) -> bool {
+    local response = Response(200)
+    response.headers.add("Content-Encoding", codingName(coding))
+    local get = Method.Get
+    local reader = decodeResponse(&get, &response).unwrap().unwrap()
+    reader.push(decoder).unwrap()
+    while reader.read(out, 1000).unwrap() > 0 { }
+    return reader.finish().isOk()
+}
+
+@test fn whatIsCodedDecodesAndAFlushSendsIt() {
+    local encoder = ContentEncoder(ContentCoding.Gzip)
+    local other = ContentEncoder(ContentCoding.Deflate, 9)
+    for round in 0..2 {
+        local text = String()
+        local packed = String()
+        for i in 0..2000 {
+            local line = format("data: event {} of round {}\n\n", i as u64, round as u64)
+            encoder.write(&line, &packed).unwrap()
+            text.append(&line)
+        }
+        // what was flushed can be read before the body ends
+        encoder.flush(&packed).unwrap()
+        assert!(packed.endsWith("\x00\x00\xff\xff"))
+        encoder.finish(&packed).unwrap()
+        assert!(encoder.write("late", &packed).isErr())
+        local back = String()
+        assert!(undo(&packed, ContentCoding.Gzip, &back) && back.equals(&text) && packed.length() < text.length() / 4)
+        local second = String()
+        other.write(&text, &second).unwrap()
+        other.finish(&second).unwrap()
+        local again = String()
+        assert!(undo(&second, ContentCoding.Deflate, &again) && again.equals(&text))
+        encoder.reset()
+        other.reset()
+    }
+}
+#endif

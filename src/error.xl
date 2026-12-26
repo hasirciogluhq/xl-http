@@ -28,6 +28,10 @@ export enum HttpError {
     Url
     /// The connection broke a rule of HTTP/2 or HTTP/3 and ends. The number is the error code of that protocol.
     Protocol(u64, String)
+    /// A body with a `Content-Encoding` could not be decoded: corrupt, cut short or not as it is allowed. The text says which.
+    BadContent(String)
+    /// A body with a `Content-Encoding` decodes to more than its limit.
+    DecodedTooLarge
 }
 
 /// `Malformed` with a text of this package.
@@ -51,13 +55,16 @@ export fn describe(e: *HttpError) -> String {
         case HttpError.Unwritable(why) { return format("cannot send: {}", &why) }
         case HttpError.Url { return String("not an http:// or https:// URL") }
         case HttpError.Protocol(code, what) { return format("protocol error {}: {}", code, &what) }
+        case HttpError.BadContent(what) { return format("bad content: {}", &what) }
+        case HttpError.DecodedTooLarge { return String("the decoded body is too large") }
     }
 }
 
 /// The status a server answers a request with that failed this way; 0 when there is nothing to answer.
 export fn statusFor(e: *HttpError) -> u16 {
     switch *e {
-        case HttpError.Malformed(_) { return 400 }
+        case HttpError.Malformed(_), HttpError.BadContent { return 400 }
+        case HttpError.DecodedTooLarge { return 413 }
         case HttpError.TargetTooLong { return 414 }
         case HttpError.HeadTooLarge { return 431 }
         case HttpError.BodyTooLarge { return 413 }
@@ -75,7 +82,7 @@ export fn isStreamFailure(e: *HttpError) -> bool {
         case HttpError.Io(_), HttpError.Closed { return true }
         case HttpError.Malformed, HttpError.TargetTooLong, HttpError.HeadTooLarge, HttpError.BodyTooLarge,
             HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable, HttpError.Unwritable, HttpError.Url,
-            HttpError.Protocol {
+            HttpError.Protocol, HttpError.BadContent, HttpError.DecodedTooLarge {
             return false
         }
     }

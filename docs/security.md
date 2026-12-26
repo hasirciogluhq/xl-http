@@ -74,6 +74,20 @@ A stream that stalls without a frame is not noticed: put a timeout on the stream
 | Bodies piling up for a slow reader | yes | body bytes stay in QUIC until `read` | `aBodyStaysInQuicUntilItIsRead` (h3/connection) |
 | Replayed 0-RTT requests | yes, not handled | the caller's QUIC must not accept 0-RTT, or must hand over only requests that are safe to replay | |
 
+## Content coding
+
+Decoding is off until the caller asks for it. The decoder itself is [xl-compress](https://github.com/hasirciogluhq/xl-compress),
+which lists its own attacks.
+
+| Attack | Applies | Defence | Test (file in `src/content`) |
+| --- | --- | --- | --- |
+| Decompression bomb, also through nested codings | yes | each coding decodes to at most the limit, 64 MiB unless the caller names one | `aBombStopsAtTheDecodedLimit` (decode) |
+| Many codings on one body | yes | at most three | `onlyAFewCodingsAreUndone` (decode) |
+| Endless empty blocks or empty gzip members, which cost time and give nothing | yes | at most 256 KiB of coded input in a row without output, and `maxCoded` in all | `inputThatGivesNoOutputIsCutOff`, `codedInputHasALimitToo` (decode) |
+| Cut or changed data taken as whole | yes | `finish` and the checksums | `everyCutAndEveryFlipIsAnError` (decode) |
+| Data hidden after the end of the coded body | yes | refused | `bytesAfterTheEndAreRefused` (decode) |
+| BREACH (CVE-2013-3587): a secret is guessed from the size of coded responses that also repeat the attacker's input | yes, not handled | a server must not code a response that holds a secret next to text from the request, or must mask the secret or vary it | |
+
 ## Semantics helpers
 
 | Attack or advisory | Applies | Defence | Test |

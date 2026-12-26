@@ -1,0 +1,15 @@
+// The content codings this package knows (RFC 9110 section 8.4), shared by the decoder and the encoder.
+from "std/str/string" import String
+
+export enum ContentCoding: u8 {
+    Gzip        // RFC 1952
+    Deflate     // RFC 1950; some servers send RFC 1951 without the zlib frame, which is read too
+}
+
+/// The name a `Content-Encoding` field gives the coding.
+export fn codingName(coding: ContentCoding) -> str {
+    switch coding {
+        case ContentCoding.Gzip { return "gzip" }
+        case ContentCoding.Deflate { return "deflate" }
+    }
+}

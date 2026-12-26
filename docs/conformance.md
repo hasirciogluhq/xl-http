@@ -34,6 +34,16 @@ Status of each part: done, partial or not done. Tests are in `src`, named with t
 | 14 range requests | partial: `bytes` ranges and `Content-Range`; no `multipart/byteranges` | `theThreeFormsResolveAgainstTheLength`, `contentRangeIsWrittenAndRead` (semantics/range) |
 | 15 status codes | done: reason phrases of the registered codes | `aRegisteredStatusHasItsPhrase` (status) |
 
+## Content coding (RFC 9110 sections 8.4 and 12.5.3)
+
+| Part | Status | Test (file in `src/content`) |
+| --- | --- | --- |
+| `gzip`, `x-gzip`, `deflate`, `identity`, several codings | done | `theCodingsOfRealEncodersAreUndoneAtEverySplit` (decode) |
+| `Accept-Encoding` with q-values, `*`, `identity` | done | `theRequestChoosesTheCoding` (encode) |
+| `Vary`, weak `ETag`, `no-transform` | done | `theFieldsFollowTheChoice`, `whatMustNotBeCodedIsLeftAlone` (encode) |
+| `br`, `zstd`, `compress` | not done: the body is left coded | `whatIsNotDecodedKeepsItsFields` (decode) |
+| Coded `Transfer-Encoding` | not done: refused | |
+
 ## RFC 9113, HTTP/2
 
 h2spec 2.6.0 against `examples/h2server.xl` passes 144 of 146 cases. The two others expect an error for a stream that depends

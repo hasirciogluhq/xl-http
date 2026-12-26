@@ -10,7 +10,8 @@ from "github.com/hasirciogluhq/xl-http" import HttpError, describe, statusFor, M
     parseRange, resolveRanges, contentRange, unsatisfiedRange, parseContentRange, EntityTag, Precondition,
     evaluatePreconditions, rangeApplies, preferredMediaType, preferredLanguage, preferredToken, CacheControl,
     parseCacheControl, Limits, ClientConnection, ServerConnection, Http2Connection, Http2Role, H2Event, h2Tunnel,
-    Http3Connection, Http3Role, QuicConnection, QuicEvent, QuicRead
+    Http3Connection, Http3Role, QuicConnection, QuicEvent, QuicRead, ContentEncoder, encodingFor, decodeResponse,
+    ACCEPT_ENCODING
 
 /// Gives `input` and keeps what is written.
 class Memory {
@@ -84,6 +85,26 @@ fn http3() -> Result<bool, HttpError> {
     local id = client.request(&request, true)?
     local event = client.next()?
     return Result.Ok(id == 0 && quic.written > 0 && event.isNone())
+}
+
+/// Codes a body for a request that asks for gzip and decodes it again.
+fn coding() -> Result<bool, HttpError> {
+    local request = Request(Method.Get, "/")
+    request.headers.add("Accept-Encoding", ACCEPT_ENCODING)
+    local response = Response(200)
+    local chosen = encodingFor(&request, &response, Option.None)
+    if chosen.isNone() { return Result.Ok(false) }
+    local encoder = ContentEncoder(chosen.unwrap())
+    local packed = String()
+    encoder.write("hello", &packed)?
+    encoder.finish(&packed)?
+    local get = Method.Get
+    local decoder = decodeResponse(&get, &response)?.unwrap()
+    decoder.push(&packed)?
+    local out = String()
+    while decoder.read(&out, 16)? > 0 { }
+    decoder.finish()?
+    return Result.Ok(out.equals("hello"))
 }
 
 /// The request a client sends for `url`, as bytes.
@@ -183,6 +204,11 @@ fn http2() -> Result<bool, HttpError> {
     local third = http3()
     if third.isErr() || !third.unwrap() {
         println("consumer failed: HTTP/3")
+        return 1
+    }
+    local coded = coding()
+    if coded.isErr() || !coded.unwrap() {
+        println("consumer failed: content coding")
         return 1
     }
     local result = roundTrip()

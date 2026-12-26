@@ -38,9 +38,15 @@ for opt in O0 O2 O3; do part "test-$opt" timeout 600 xl test "-$opt"; done
 # A program that depends on the package, built as xl builds it for a user: the package is a module of its own, without
 # the test code.
 src=$PWD/src
-if command -v cygpath >/dev/null; then src=$(cygpath -m "$src"); fi
+version=$(sed -n 's/.*xl-compress" = "\([^"]*\)".*/\1/p' xlang.toml)
+dependency=$PWD/.xlang/cache/github.com/hasirciogluhq/xl-compress@$version/src
+if command -v cygpath >/dev/null; then
+  src=$(cygpath -m "$src")
+  dependency=$(cygpath -m "$dependency")
+fi
 consumer() {
-  xl build test/consumer/main.xl -M "github.com/hasirciogluhq/xl-http=$src" -o "$work/consumer.exe" && "$work/consumer.exe"
+  xl build test/consumer/main.xl -M "github.com/hasirciogluhq/xl-http=$src" \
+    -M "github.com/hasirciogluhq/xl-compress=$dependency" -o "$work/consumer.exe" && "$work/consumer.exe"
 }
 part consumer consumer
 for src in examples/*.xl; do

@@ -1,7 +1,8 @@
 # xl-http
 
 HTTP types and HTTP/1.1, HTTP/2 and HTTP/3 connections for [xlang](https://github.com/hasirciogluhq/xlang). The package
-opens no socket and needs only the standard library. HTTP/1.1 and HTTP/2 run over any byte stream; HTTP/3 runs over a QUIC
+opens no socket and needs only the standard library and [xl-compress](https://github.com/hasirciogluhq/xl-compress).
+HTTP/1.1 and HTTP/2 run over any byte stream; HTTP/3 runs over a QUIC
 connection that you provide.
 
 ```
@@ -118,6 +119,42 @@ export interface QuicConnection {
 `read`. Stream numbers are `u64`. Body bytes stay in QUIC until `read`, so call it until it gives 0 after a `Body` event.
 `h3Tunnel` is the `ByteStream` of an extended CONNECT (RFC 9220).
 
+## Content coding (gzip, deflate)
+
+The connections give bodies as they were sent. Decoding and coding are calls of their own, the same for every HTTP version,
+on [xl-compress](https://github.com/hasirciogluhq/xl-compress).
+
+Receiving, after the head (`decodeRequest(&request)` on a server):
+
+```xl
+local decoder = decodeResponse(&request.method, &response)?        // Option<ContentDecoder>
+// for each piece of the body that was read:
+decoder.push(&piece)?
+while decoder.read(&out, 16384)? > 0 { use(&out)  out.clear() }
+// when the body has ended:
+decoder.finish()?                                                  // a body cut short is an error
+```
+
+- `gzip`, `x-gzip` and `deflate` (with or without the zlib frame) are undone, up to three of them, the last applied first.
+  A coding that is not known stays in `Content-Encoding`, with those applied before it, and the bytes stay coded.
+- As in reqwest, a body that is decoded loses `Content-Encoding` and `Content-Length`: they described the coded bytes.
+- HEAD, 204, 304, 206 and CONNECT are not decoded. A body of no bytes is an empty body.
+- The decoded size is limited, to 64 MiB unless you name a limit: `DecodedTooLarge`. Corrupt or cut data, and coded input
+  that goes on without output, are `BadContent`. `decoder.maxCoded` bounds the coded bytes; set it to your body limit.
+
+Sending from a server:
+
+```xl
+local coding = encodingFor(&request, &response, Option.Some(length))    // changes the fields of `response`
+// Some: make or reset a ContentEncoder, then write, flush and finish; send what they append. None: send the body as it is.
+```
+
+`encodingFor` follows `Accept-Encoding` with q-values, `*` and `identity`, sets `Content-Encoding` and `Vary`, removes
+`Content-Length`, weakens a strong `ETag`, and leaves alone HEAD, 1xx, 204, 206, 304, bodies under 1 KiB, coded bodies and
+`Cache-Control: no-transform`. `flush` puts out what was written, as server-sent events need. An encoder takes about
+400 KiB: keep it and `reset` it. A client asks with `Accept-Encoding: ACCEPT_ENCODING`. Which media types to code, and
+whether a response may be coded at all (see BREACH in [docs/security.md](docs/security.md)), are yours to decide.
+
 ## Helpers
 
 Byte ranges, conditional requests, content negotiation, `Cache-Control`, HTTP dates and URLs.
@@ -135,6 +172,7 @@ Import from the package root only; `src/index.xl` is the facade.
 | `h1/read`, `h1/send` | heads and bodies from and to a stream |
 | `h1/client`, `h1/server` | the two connections |
 | `fields` | messages as the field lists of HTTP/2 and HTTP/3 |
+| `content/` | `Content-Encoding`: the decoder, the choice and the encoder, for every version |
 | `coding/` | integers, the Huffman code and the field table that header compression shares |
 | `h2/frame`, `h2/hpack/`, `h3/frame`, `h3/qpack/` | frames, HPACK and QPACK, without I/O |
 | `h2/connection`, `h2/state`, `h2/tunnel` | the HTTP/2 connection, its streams, and one stream as a `ByteStream` |

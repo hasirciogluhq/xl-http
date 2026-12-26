@@ -19,6 +19,11 @@ export { Http2Connection, Http2Role, Http2Limits } from "h2/connection"
 export { H2Event } from "h2/state"
 export { H2Tunnel, h2Tunnel } from "h2/tunnel"
 export { NO_ERROR, PROTOCOL_ERROR, INTERNAL_ERROR, REFUSED_STREAM, CANCEL, ENHANCE_YOUR_CALM } from "h2/frame"
+export { ContentCoding, codingName } from "content/coding"
+export { ContentDecoder, decodeResponse, decodeRequest, DEFAULT_DECODED_LIMIT } from "content/decode"
+export {
+    ContentEncoder, encodingFor, chooseCoding, acceptsIdentity, ACCEPT_ENCODING, DEFAULT_SMALLEST_CODED
+} from "content/encode"
 export { QuicConnection, QuicEvent, QuicRead } from "h3/quic"
 export { Http3Connection, Http3Role, Http3Limits } from "h3/connection"
 export { H3Event } from "h3/state"

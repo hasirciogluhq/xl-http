@@ -1,0 +1,401 @@
+// Undoes `Content-Encoding` of a received body, in pieces. It works on the bytes the body readers give, whatever the HTTP
+// version, and does nothing unless the caller asks for it.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-compress" import Inflater, inflateSettings, Format, Status, Progress, DecodeError
+from "../error" import HttpError, describe
+from "../headers" import Headers
+from "../method" import Method, methodText
+from "../message" import Request, Response
+from "coding" import ContentCoding
+
+/// The most bytes a body may decode to when the caller names no limit.
+export const DEFAULT_DECODED_LIMIT: u64 = 67108864
+
+const MAX_CODINGS: usize = 3            // undone for one body
+const PIECE: usize = 16384              // coded bytes given to an inflater at once
+const SLACK: u64 = 65536                // coded bytes over the decoded limit, for data that does not compress
+const MAX_SILENT: usize = 262144        // coded bytes in a row that decode to nothing
+
+fn bad(what: str) -> HttpError { return HttpError.BadContent(String(what)) }
+
+fn lift(error: DecodeError) -> HttpError {
+    switch error {
+        case DecodeError.Truncated { return bad("the coded body is cut short") }
+        case DecodeError.Corrupt { return bad("the coded body is corrupt") }
+        case DecodeError.Checksum { return bad("the checksum of the coded body does not match") }
+        case DecodeError.Limit { return HttpError.DecodedTooLarge }
+        case DecodeError.Unsupported { return bad("the coded body uses a feature that is not read") }
+    }
+}
+
+/// One coding that is being undone.
+class Layer {
+    inflater: Inflater
+    undecided: bool         // `deflate` before its first two bytes: with the zlib frame or without
+    limit: usize
+    input: String           // coded bytes, from `at` on not used
+    at: usize
+    silent: usize
+
+    fn init(self, coding: ContentCoding, limit: usize) {
+        local settings = inflateSettings(coding == ContentCoding.Gzip ? Format.Gzip : Format.Zlib)
+        settings.limit = limit
+        self.inflater = Inflater(settings)
+        self.undecided = coding == ContentCoding.Deflate
+        self.limit = limit
+        self.input = String()
+        self.at = 0
+        self.silent = 0
+    }
+
+    fn left(self) -> usize { return self.input.length() - self.at }
+
+    fn compact(self) {
+        if self.left() == 0 {
+            self.input.clear()
+            self.at = 0
+        } else if self.at >= PIECE {
+            self.input = self.input.slice(self.at, self.left())
+            self.at = 0
+        }
+    }
+
+    /// Looks for a zlib header: the method 8, a window of at most 32 KiB and the check bits.
+    fn decide(self) {
+        local first = self.input.at(self.at) as u32
+        local second = self.input.at(self.at + 1) as u32
+        local framed = (first & 15) == 8 && (first >> 4) <= 7 && ((first << 8) | second) % 31 == 0
+        if !framed {
+            local settings = inflateSettings(Format.Raw)
+            settings.limit = self.limit
+            self.inflater = Inflater(settings)
+        }
+        self.undecided = false
+    }
+}
+
+/// Undoes the codings of one body: `push` what arrived, `read` until it gives 0, and `finish` when the body has ended.
+export class ContentDecoder {
+    /// The most coded bytes `push` takes; it bounds the time a body can cost. Set it before the first call, such as to the
+    /// body limit of the connection.
+    maxCoded: u64
+    layers: Vec<Layer>      // from the coding applied last to the one applied first
+    coded: u64
+
+    /// A decoder for `codings`, given in the order they were applied, which decode to at most `limit` bytes.
+    fn init(self, codings: *Vec<ContentCoding>, limit: u64) {
+        self.maxCoded = limit > 18446744073709551615 - SLACK ? limit : limit + SLACK
+        self.coded = 0
+        self.layers = Vec<Layer>()
+        for i in 0..codings.length() {
+            self.layers.push(Layer(*codings.get(codings.length() - 1 - i), limit as usize))
+        }
+    }
+
+    /// Takes more of the coded body. `BodyTooLarge` when it is over `maxCoded`.
+    fn push(self, data: str) -> Result<bool, HttpError> {
+        self.coded += data.len as u64
+        if self.coded > self.maxCoded { return Result.Err(HttpError.BodyTooLarge) }
+        local first = self.layers.get(0)
+        first.compact()
+        first.input.append(data)
+        return Result.Ok(true)
+    }
+
+    fn push(self, data: *String) -> Result<bool, HttpError> { return self.push(data.asStr()) }
+
+    /// Appends at most `max` decoded bytes to `out`: the count, 0 when more has to be pushed. `DecodedTooLarge` past the
+    /// limit and `BadContent` for data that is not right; what is in `out` by then is not to be trusted.
+    fn read(self, out: *String, max: usize) -> Result<usize, HttpError> {
+        if max == 0 { return Result.Ok(0) }
+        return self.pull(self.layers.length() - 1, out, max)
+    }
+
+    fn pull(self, index: usize, out: *String, max: usize) -> Result<usize, HttpError> {
+        local layer = self.layers.get(index)
+        while true {
+            if layer.undecided && layer.left() >= 2 { layer.decide() }
+            if !layer.undecided {
+                local n = layer.left() < PIECE ? layer.left() : PIECE
+                local used: usize = 0
+                local made: usize = 0
+                local done = false
+                switch layer.inflater.read(layer.input.asStr()[layer.at..layer.at + n], out, max) {
+                    case Result.Ok(step) {
+                        used = step.used
+                        made = step.made
+                        done = step.status == Status.Done
+                    }
+                    case Result.Err(error) { return Result.Err(lift(error)) }
+                }
+                layer.at += used
+                if made > 0 {
+                    layer.silent = 0
+                    return Result.Ok(made)
+                }
+                if done && used < n { return Result.Err(bad("bytes after the end of the coded body")) }
+                layer.silent += used
+                if layer.silent > MAX_SILENT { return Result.Err(bad("too much coded input gives no output")) }
+                if used > 0 { continue }
+            }
+            if index == 0 { break }
+            layer.compact()
+            if self.pull(index - 1, &layer.input, PIECE)? == 0 { break }
+        }
+        return Result.Ok(0)
+    }
+
+    /// To call when the whole body was pushed and `read` gave 0: `BadContent` when the coded data is cut short. A body of no
+    /// bytes at all is an empty body.
+    fn finish(self) -> Result<bool, HttpError> {
+        if self.coded == 0 { return Result.Ok(true) }
+        for i in 0..self.layers.length() {
+            local layer = self.layers.get(i)
+            if layer.left() > 0 || layer.undecided { return Result.Err(bad("the coded body is cut short")) }
+            switch layer.inflater.finish() {
+                case Option.Some(error) { return Result.Err(lift(error)) }
+                case Option.None { }
+            }
+        }
+        return Result.Ok(true)
+    }
+}
+
+/// Takes the codings that can be undone off the end of `Content-Encoding`. When there are any, the field keeps only those
+/// before them and `Content-Length` goes: neither describes the decoded body.
+fn strip(headers: *Headers, limit: u64) -> Result<Option<ContentDecoder>, HttpError> {
+    local listed = Vec<String>()
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase("content-encoding") { continue }
+        local parts = field.value.split(",")
+        for part in parts {
+            local name = part.trim()
+            if name.length() > 0 && !name.equalsIgnoreCase("identity") { listed.push(name) }
+        }
+    }
+    local codings = Vec<ContentCoding>()
+    local kept = listed.length()
+    while kept > 0 {
+        local name = listed.get(kept - 1)
+        if name.equalsIgnoreCase("gzip") || name.equalsIgnoreCase("x-gzip") {
+            codings.push(ContentCoding.Gzip)
+        } else if name.equalsIgnoreCase("deflate") {
+            codings.push(ContentCoding.Deflate)
+        } else {
+            break
+        }
+        if codings.length() > MAX_CODINGS { return Result.Err(bad("too many content codings")) }
+        kept--
+    }
+    if codings.isEmpty() { return Result.Ok(Option.None) }
+    local rest = String()
+    for i in 0..kept {
+        if i > 0 { rest.append(", ") }
+        rest.append(listed.get(i))
+    }
+    headers.remove("content-encoding")
+    headers.remove("content-length")
+    if rest.length() > 0 { headers.add("Content-Encoding", &rest) }
+    // collected from the last applied on
+    local applied = Vec<ContentCoding>()
+    for i in 0..codings.length() { applied.push(*codings.get(codings.length() - 1 - i)) }
+    return Result.Ok(Option.Some(ContentDecoder(&applied, limit)))
+}
+
+/// The decoder for the body of `response` to a request of `method`; None when its bytes are to be taken as they are: no
+/// coding this package knows, or HEAD, 204, 304, 206 and CONNECT, whose bytes are not a coded body. A coding it does not
+/// know stays in `Content-Encoding`, with those applied before it.
+export fn decodeResponse(method: *Method, response: *Response, limit: u64) -> Result<Option<ContentDecoder>, HttpError> {
+    local verb = methodText(method)
+    local status = response.status
+    local opened = verb == "CONNECT" && status >= 200 && status < 300
+    if verb == "HEAD" || opened || status < 200 || status == 204 || status == 304 || status == 206 {
+        return Result.Ok(Option.None)
+    }
+    return strip(&response.headers, limit)
+}
+
+/// The same with `DEFAULT_DECODED_LIMIT`.
+export fn decodeResponse(method: *Method, response: *Response) -> Result<Option<ContentDecoder>, HttpError> {
+    return decodeResponse(method, response, DEFAULT_DECODED_LIMIT)
+}
+
+/// The decoder for the body of a received request; None when its bytes are to be taken as they are.
+export fn decodeRequest(request: *Request, limit: u64) -> Result<Option<ContentDecoder>, HttpError> {
+    return strip(&request.headers, limit)
+}
+
+/// The same with `DEFAULT_DECODED_LIMIT`.
+export fn decodeRequest(request: *Request) -> Result<Option<ContentDecoder>, HttpError> {
+    return strip(&request.headers, DEFAULT_DECODED_LIMIT)
+}
+
+#if test
+// Made by the zlib and gzip of Python 3 from "hello, hello, hello, compressed world\n".
+const PLAIN: str = "hello, hello, hello, compressed world\n"
+const GZIPPED: str = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\xd7\x51\xc8\x40\xa1\x92\xf3\x73\x0b\x8a\x52\x8b\x8b\x53\x53\x14\xca\xf3\x8b\x72\x52\xb8\x00\x6d\xdc\x53\xad\x26\x00\x00\x00"
+const ZLIBBED: str = "\x78\xda\xcb\x48\xcd\xc9\xc9\xd7\x51\xc8\x40\xa1\x92\xf3\x73\x0b\x8a\x52\x8b\x8b\x53\x53\x14\xca\xf3\x8b\x72\x52\xb8\x00\x09\xe5\x0d\xa8"
+const DEFLATED: str = "\xcb\x48\xcd\xc9\xc9\xd7\x51\xc8\x40\xa1\x92\xf3\x73\x0b\x8a\x52\x8b\x8b\x53\x53\x14\xca\xf3\x8b\x72\x52\xb8\x00"
+const ZLIB_OF_GZIP: str = "\x78\xda\x93\xef\xe6\x60\x00\x01\xa6\xff\xa7\x3d\xce\x9e\x3c\x79\x3d\xf0\x84\xc3\xc2\x49\x9f\x8b\xb9\xbb\x82\xba\xbb\x83\x83\x45\x4e\x7d\xee\x2e\x0a\xda\xc1\x90\x7b\x27\x78\xad\x1a\x50\x15\x00\xb1\xda\x12\xd9"
+// 100000 zero bytes
+const ZEROS: str = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc1\x31\x01\x00\x00\x00\xc2\xa0\xf5\x4f\x6d\x0d\x0f\xa0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x57\x03\x7d\x95\x11\xd4\xa0\x86\x01\x00"
+
+/// Pushes `data` in two parts, cut at `cut`, and reads `step` bytes at a time.
+fn decodeSplit(codings: str, data: str, cut: usize, step: usize, limit: u64, out: *String) -> Result<bool, HttpError> {
+    local response = Response(200)
+    response.headers.add("Content-Encoding", codings)
+    local get = Method.Get
+    local decoder = decodeResponse(&get, &response, limit)?.unwrap()
+    for part in [data[0..cut], data[cut..data.len]] {
+        decoder.push(*part)?
+        while decoder.read(out, step)? > 0 { }
+    }
+    return decoder.finish()
+}
+
+fn decodes(codings: str, data: str) {
+    for cut in 0..data.len + 1 {
+        for step in [1, 5, 4096] {
+            local out = String()
+            assert!(decodeSplit(codings, data, cut, *step as usize, 1000, &out).isOk() && out.equals(PLAIN))
+        }
+    }
+}
+
+/// The text of the error of decoding `data` whole.
+fn failureOf(codings: str, data: str, limit: u64) -> String {
+    local out = String()
+    local result = decodeSplit(codings, data, 0, 4096, limit, &out)
+    if result.isOk() { return String("decoded") }
+    local error = result.unwrapErr()
+    return describe(&error)
+}
+
+@test fn theCodingsOfRealEncodersAreUndoneAtEverySplit() {
+    decodes("gzip", GZIPPED)
+    decodes("x-gzip", GZIPPED)
+    decodes("deflate", ZLIBBED)
+    decodes("deflate", DEFLATED)
+    decodes("gzip, deflate", ZLIB_OF_GZIP)
+    decodes("identity, GZIP", GZIPPED)
+}
+
+@test fn everyCutAndEveryFlipIsAnError() {
+    for cut in 1..GZIPPED.len {
+        local out = String()
+        assert!(decodeSplit("gzip", GZIPPED[0..cut], 0, 4096, 1000, &out).isErr())
+    }
+    for cut in 1..ZLIBBED.len {
+        local out = String()
+        assert!(decodeSplit("deflate", ZLIBBED[0..cut], 0, 4096, 1000, &out).isErr())
+    }
+    local broken = String(GZIPPED[0..GZIPPED.len - 8])
+    broken.append("\x00\x00\x00\x00\x26\x00\x00\x00")
+    assert!(failureOf("gzip", broken.asStr(), 1000).equals("bad content: the checksum of the coded body does not match"))
+    assert!(failureOf("gzip", PLAIN, 1000).equals("bad content: the coded body is corrupt"))
+}
+
+@test fn bytesAfterTheEndAreRefused() {
+    for codings in ["gzip", "deflate"] {
+        local data = String(*codings == "gzip" ? GZIPPED : ZLIBBED)
+        data.append("junk")
+        assert!(failureOf(*codings, data.asStr(), 1000).equals("bad content: bytes after the end of the coded body"))
+    }
+}
+
+@test fn aBombStopsAtTheDecodedLimit() {
+    local out = String()
+    assert!(decodeSplit("gzip", ZEROS, 0, 4096, 100000, &out).isOk() && out.length() == 100000)
+    assert!(failureOf("gzip", ZEROS, 99999).equals("the decoded body is too large"))
+    // each layer of nested codings has the limit of its own
+    assert!(failureOf("gzip, deflate", ZLIB_OF_GZIP, 20).equals("the decoded body is too large"))
+}
+
+@test fn codedInputHasALimitToo() {
+    local codings = Vec<ContentCoding>()
+    codings.push(ContentCoding.Gzip)
+    local decoder = ContentDecoder(&codings, 10)
+    decoder.maxCoded = 8
+    assert!(decoder.push("\x1f\x8b\x08\x00").isOk() && decoder.push("\x00\x00\x00\x00\x00").isErr())
+}
+
+/// Pushes `unit` after `start` again and again, and gives the error that stops it.
+fn endless(codings: ContentCoding, start: str, unit: str) -> String {
+    local list = Vec<ContentCoding>()
+    list.push(codings)
+    local decoder = ContentDecoder(&list, 1000000)
+    local piece = String()
+    while piece.length() < 4096 { piece.append(unit) }
+    decoder.push(start).unwrap()
+    local out = String()
+    for round in 0..1000 {
+        local pushed = decoder.push(&piece)
+        if pushed.isErr() {
+            local error = pushed.unwrapErr()
+            return describe(&error)
+        }
+        local read = decoder.read(&out, 4096)
+        if read.isErr() {
+            local error = read.unwrapErr()
+            return describe(&error)
+        }
+    }
+    return String("went on")
+}
+
+@test fn inputThatGivesNoOutputIsCutOff() {
+    local silent = "bad content: too much coded input gives no output"
+    // empty stored blocks that are not the last, in a zlib stream
+    assert!(endless(ContentCoding.Deflate, "\x78\x9c", "\x00\x00\x00\xff\xff").equals(silent))
+    // empty gzip members
+    local member = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert!(endless(ContentCoding.Gzip, "", member).equals(silent))
+}
+
+@test fn whatIsNotDecodedKeepsItsFields() {
+    local get = Method.Get
+    local head = Method.Head
+    for status in [204, 206, 304, 101] {
+        local response = Response(*status as u16)
+        response.headers.add("Content-Encoding", "gzip")
+        assert!(decodeResponse(&get, &response).unwrap().isNone() && response.headers.has("content-encoding"))
+    }
+    local response = Response(200)
+    response.headers.add("Content-Encoding", "gzip")
+    response.headers.add("Content-Length", "46")
+    assert!(decodeResponse(&head, &response).unwrap().isNone() && response.headers.has("content-length"))
+    response.headers.set("Content-Encoding", "br")
+    assert!(decodeResponse(&get, &response).unwrap().isNone() && response.headers.has("content-length"))
+    response.headers.set("Content-Encoding", "gzip, br")
+    assert!(decodeResponse(&get, &response).unwrap().isNone())
+}
+
+@test fn whatIsDecodedLosesItsFields() {
+    local get = Method.Get
+    local response = Response(200)
+    response.headers.add("Content-Encoding", "br")
+    response.headers.add("Content-Encoding", "gzip")
+    response.headers.add("Content-Length", "46")
+    assert!(decodeResponse(&get, &response).unwrap().isSome())
+    assert!(response.headers.get("content-encoding").unwrap().equals("br") && !response.headers.has("content-length"))
+    local request = Request(Method.Post, "/")
+    request.headers.add("Content-Encoding", "gzip")
+    assert!(decodeRequest(&request).unwrap().isSome() && !request.headers.has("content-encoding"))
+}
+
+@test fn onlyAFewCodingsAreUndone() {
+    local response = Response(200)
+    response.headers.add("Content-Encoding", "gzip, gzip, gzip, gzip")
+    local get = Method.Get
+    assert!(decodeResponse(&get, &response).isErr())
+}
+
+@test fn anEmptyBodyIsEmpty() {
+    local out = String()
+    assert!(decodeSplit("gzip", "", 0, 10, 10, &out).isOk() && out.length() == 0)
+}
+#endif

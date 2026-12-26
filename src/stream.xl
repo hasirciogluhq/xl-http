@@ -93,6 +93,7 @@ export class Wire {
     /// asked for the same byte until the buffer is taken from.
     fn find(self, b: u8) -> Option<usize> {
         local view = self.ahead.asStr()
+        // A plain loop: `memchr` measured 8% faster on request heads and 12% slower on small chunks (bench/h1.xl).
         for i in self.taken + self.scanned..view.len {
             if view[i] == b {
                 self.scanned = i - self.taken

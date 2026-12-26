@@ -1,0 +1,152 @@
+// Speed of the hot paths of HTTP/1.1. Each case runs for about a second on one thread; nothing here passes or fails.
+//   xl run -O3 bench/h1.xl
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/io" import println
+from "std/sys" import sysClockNanos
+from "../src/message" import Response, BodySize
+from "../src/stream" import ByteStream, Wire
+from "../src/h1/read" import limits, readRequestHead, readResponseHead, BodyReader
+from "../src/h1/write" import writeResponseHead
+from "../src/h1/framing" import Framing
+
+define ROUND = 1000             // iterations between two looks at the clock
+define SECOND = 1000000000
+
+/// Gives `input` again and again and drops what is written.
+class Loop {
+    input: String
+    at: usize
+
+    fn init(self, input: String) {
+        self.input = input
+        self.at = 0
+    }
+}
+
+impl ByteStream for Loop {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local left = self.input.length() - self.at
+        local n = left < max ? left : max
+        into.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        if self.at == self.input.length() { self.at = 0 }
+        return Result.Ok(n)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> { return Result.Ok(data.len) }
+}
+
+/// What a browser sends for a page, about 500 bytes.
+fn requestHead() -> String {
+    local out = String("GET /items/42?fields=name,price HTTP/1.1\r\nHost: api.example.com\r\n")
+    out.append("User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36\r\n")
+    out.append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\n")
+    out.append("Accept-Language: en-US,en;q=0.5\r\nAccept-Encoding: gzip, deflate, br\r\n")
+    out.append("Cookie: session=0123456789abcdef0123456789abcdef; theme=dark\r\n")
+    out.append("Cache-Control: max-age=0\r\nConnection: keep-alive\r\n\r\n")
+    return out
+}
+
+/// A chunked body of `count` chunks of `size` bytes.
+fn chunkedBody(count: usize, size: usize, sizeLine: str) -> String {
+    local out = String()
+    local data = String(size, b'x')
+    for i in 0..count {
+        out.append(sizeLine)
+        out.append(&data)
+        out.append("\r\n")
+    }
+    out.append("0\r\n\r\n")
+    return out
+}
+
+fn report(name: str, done: u64, bytes: usize, nanos: i64) {
+    local each = nanos as u64 * 10 / done
+    local rate = done * bytes as u64 * 1000 / nanos as u64
+    println("{}: {}.{} ns each, {} MB/s", name, each / 10, each % 10, rate)
+}
+
+fn parseHeads() {
+    local input = requestHead()
+    local size = input.length()
+    local stream = Loop(input)
+    local wire = Wire(stream)
+    local bounds = limits(0)
+    local done: u64 = 0
+    local start = sysClockNanos()
+    while sysClockNanos() - start < SECOND {
+        for i in 0..ROUND {
+            if readRequestHead(&wire, &bounds).unwrap().isNone() { return }
+        }
+        done += ROUND
+    }
+    report("parse request head", done, size, sysClockNanos() - start)
+}
+
+fn parseResponseHeads() {
+    local input = String("HTTP/1.1 200 OK\r\nDate: Sat, 26 Dec 2026 04:27:14 GMT\r\nContent-Type: application/json\r\n")
+    input.append("Content-Length: 1234\r\nCache-Control: no-store\r\nServer: example\r\nConnection: keep-alive\r\n\r\n")
+    local size = input.length()
+    local stream = Loop(input)
+    local wire = Wire(stream)
+    local bounds = limits(0)
+    local done: u64 = 0
+    local start = sysClockNanos()
+    while sysClockNanos() - start < SECOND {
+        for i in 0..ROUND {
+            if readResponseHead(&wire, &bounds).unwrap().status != 200 { return }
+        }
+        done += ROUND
+    }
+    report("parse response head", done, size, sysClockNanos() - start)
+}
+
+fn writeHeads() {
+    local response = Response(200)
+    response.headers.add("Content-Type", "application/json")
+    response.headers.add("Cache-Control", "no-store")
+    response.headers.add("Server", "example")
+    local out = String()
+    local done: u64 = 0
+    local start = sysClockNanos()
+    while sysClockNanos() - start < SECOND {
+        for i in 0..ROUND {
+            out.clear()
+            writeResponseHead(&out, &response, BodySize.Length(1234), "", "Sat, 26 Dec 2026 04:27:14 GMT").unwrap()
+        }
+        done += ROUND
+    }
+    report("write response head", done, out.length(), sysClockNanos() - start)
+}
+
+fn readChunked(name: str, body: String) {
+    local size = body.length()
+    local stream = Loop(body)
+    local wire = Wire(stream)
+    local bounds = limits(1073741824)
+    local reader = BodyReader()
+    local out = String()
+    local done: u64 = 0
+    local start = sysClockNanos()
+    while sysClockNanos() - start < SECOND {
+        for i in 0..100 {
+            reader.start(Framing.Chunked, &bounds)
+            while !reader.done() {
+                out.clear()
+                reader.read(&wire, &bounds, &out, 16384).unwrap()
+            }
+        }
+        done += 100
+    }
+    report(name, done, size, sysClockNanos() - start)
+}
+
+@entry fn main() -> i32 {
+    parseHeads()
+    parseResponseHeads()
+    writeHeads()
+    readChunked("chunked body, 16 chunks of 4 KiB", chunkedBody(16, 4096, "1000\r\n"))
+    readChunked("chunked body, 1024 chunks of 16 bytes", chunkedBody(1024, 16, "10\r\n"))
+    return 0
+}

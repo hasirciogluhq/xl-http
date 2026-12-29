@@ -4,4 +4,4 @@ description = "HTTP types and HTTP/1.1, HTTP/2 and HTTP/3 connections, with no s
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-compress" = "v0.1.0"
+"github.com/hasirciogluhq/xl-compress" = "v0.1.1"

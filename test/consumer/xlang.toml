@@ -1,3 +1,6 @@
 [package]
 name = "consumer"
 root = "."
+
+[dependencies]
+"github.com/hasirciogluhq/xl-http" = { path = "../.." }

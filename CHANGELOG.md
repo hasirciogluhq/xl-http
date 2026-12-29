@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/hasirciogluhq/xl-http/compare/v0.6.1...v0.6.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([518c7ec](https://github.com/hasirciogluhq/xl-http/commit/518c7ec7e2dec984e60237e6b876aee6ad9b1979))
+
 ## [0.6.1](https://github.com/hasirciogluhq/xl-http/compare/v0.6.0...v0.6.1) (2026-12-29)
 
 

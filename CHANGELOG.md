@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/hasirciogluhq/xl-http/compare/v0.6.0...v0.6.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use xl-compress v0.1.1 ([#8](https://github.com/hasirciogluhq/xl-http/issues/8)) ([c0d8944](https://github.com/hasirciogluhq/xl-http/commit/c0d8944bf086889835f8bab09dba6e82f24e8a73))
+
 ## [0.6.0](https://github.com/hasirciogluhq/xl-http/compare/v0.5.0...v0.6.0) (2026-12-26)
 
 
